@@ -1,0 +1,1424 @@
+#!/usr/bin/env python3
+"""Extract downloadable video/photo URLs from a page URL, optionally download them."""
+
+from __future__ import annotations
+
+import argparse
+import html as htmlmod
+import http.cookiejar
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import textwrap
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from pathlib import Path
+from shutil import which
+from typing import Any
+
+__version__ = "1.0.0"
+
+UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+)
+STATUS_RE = re.compile(
+    r"(?:https?://)?(?:(?:www|mobile)\.)?(?:twitter|x|vxtwitter|fxtwitter|fixupx)\.com/"
+    r"(?:i/web/status|(?:[^/]+)/status(?:es)?)/(\d+)",
+    re.I,
+)
+BARE_ID_RE = re.compile(r"^\d{5,}$")
+TIKTOK_VIDEO_RE = re.compile(
+    r"(?:https?://)?(?:(?:www|m)\.)?tiktok\.com/"
+    r"(?:@[^/\s]+/video/|v/|embed(?:/v2)?/)(\d+)",
+    re.I,
+)
+TIKTOK_SHORT_RE = re.compile(
+    r"(?:https?://)?(?:vm\.tiktok\.com/|vt\.tiktok\.com/|(?:www\.)?tiktok\.com/t/)"
+    r"[^\s/?]+",
+    re.I,
+)
+RES_RE = re.compile(r"/(\d{2,5})x(\d{2,5})/")
+VIDEO_TYPES = {"video", "gif", "animated_gif"}
+PHOTO_TYPES = {"photo", "image"}
+PHOTO_EXTS = {"jpg", "jpeg", "png", "webp", "gif"}
+TIMEOUT = 20
+CHUNK = 64 * 1024
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+VERBOSE = False
+OPENER = urllib.request.build_opener(
+    urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
+)
+
+
+def log(msg: str) -> None:
+    if VERBOSE:
+        print(msg, file=sys.stderr)
+
+
+def die(msg: str, code: int = 1) -> None:
+    print(msg, file=sys.stderr)
+    raise SystemExit(code)
+
+
+def http_open(url: str, *, data: bytes | None = None, headers: dict[str, str] | None = None, method: str | None = None):
+    hdrs = {"User-Agent": UA, **(headers or {})}
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
+    return OPENER.open(req, timeout=TIMEOUT)
+
+
+def http_bytes(url: str, *, data: dict[str, str] | None = None, headers: dict[str, str] | None = None) -> bytes:
+    body = None
+    hdrs = dict(headers or {})
+    method = None
+    if data is not None:
+        body = urllib.parse.urlencode(data).encode()
+        hdrs.setdefault("Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
+        method = "POST"
+    log(f"{'POST' if body else 'GET'}  {url}")
+    with http_open(url, data=body, headers=hdrs, method=method) as resp:
+        return resp.read()
+
+
+def http_text(url: str, **kwargs: Any) -> str:
+    return http_bytes(url, **kwargs).decode("utf-8", "replace")
+
+
+def http_json(url: str, **kwargs: Any) -> Any:
+    raw = http_bytes(url, headers={"Accept": "application/json", **(kwargs.pop("headers", {}) or {})}, **kwargs)
+    return json.loads(raw.decode())
+
+
+def extra_headers_for(url: str) -> dict[str, str]:
+    host = urllib.parse.urlparse(url).netloc.lower()
+    if "tikcdn.io" in host:
+        return {"Referer": "https://ssstik.io/"}
+    if "tiktokcdn" in host or host.endswith("tiktok.com") or host.endswith("tiktokv.com"):
+        return {"Referer": "https://www.tiktok.com/"}
+    return {}
+
+
+def http_head(url: str) -> dict[str, Any]:
+    headers = {"User-Agent": UA, **extra_headers_for(url)}
+    try:
+        with http_open(url, headers=headers, method="HEAD") as resp:
+            length = resp.headers.get("Content-Length")
+            return {
+                "status": resp.status,
+                "content_type": resp.headers.get("Content-Type"),
+                "bytes": int(length) if length else None,
+            }
+    except urllib.error.HTTPError as exc:
+        length = exc.headers.get("Content-Length") if exc.headers else None
+        return {
+            "status": exc.code,
+            "content_type": exc.headers.get("Content-Type") if exc.headers else None,
+            "bytes": int(length) if length and exc.code < 400 else None,
+            "error": str(exc),
+        }
+
+
+def resolve_url(url: str) -> str:
+    if not url.startswith("http"):
+        url = "https://" + url
+    log(f"resolve  {url}")
+    with http_open(url, headers={"User-Agent": UA}) as resp:
+        return resp.geturl()
+
+
+def strip_query(url: str | None) -> str | None:
+    if not url:
+        return url
+    return url.split("?", 1)[0]
+
+
+def res_from_url(url: str) -> tuple[int | None, int | None]:
+    match = RES_RE.search(url)
+    if not match:
+        return None, None
+    return int(match.group(1)), int(match.group(2))
+
+
+def fmt_bytes(n: int | None) -> str:
+    if n is None:
+        return "-"
+    if n < 1024:
+        return f"{n} B"
+    units = ["KB", "MB", "GB"]
+    value = float(n)
+    for unit in units:
+        value /= 1024
+        if value < 1024:
+            return f"{value:.1f} {unit}"
+    return f"{value / 1024:.1f} TB"
+
+
+def fmt_duration(seconds: float | None, exact: bool = False) -> str:
+    if seconds is None:
+        return "-"
+    total = int(round(seconds))
+    m, s = divmod(total, 60)
+    h, m = divmod(m, 60)
+    clock = f"{h}:{m:02d}:{s:02d}" if h else f"{m}:{s:02d}"
+    if exact:
+        return f"{clock} ({seconds:g}s)"
+    return clock
+
+
+def fmt_bitrate(bps: int | None) -> str:
+    if not bps:
+        return "-"
+    if bps >= 1_000_000:
+        return f"{bps / 1_000_000:.2f} Mbps"
+    return f"{bps / 1000:.0f} kbps"
+
+
+def fmt_res(width: int | None, height: int | None) -> str:
+    if width and height:
+        return f"{width}x{height}"
+    return "-"
+
+
+def is_video(item: dict[str, Any]) -> bool:
+    return (item.get("type") or "").lower() in VIDEO_TYPES
+
+
+def guess_container(
+    url: str | None,
+    *,
+    ext: str | None = None,
+    protocol: str | None = None,
+    fmt_id: str | None = None,
+    content_type: str | None = None,
+) -> str | None:
+    proto = protocol or ""
+    fid = fmt_id or ""
+    ctype = (content_type or "").lower()
+    if proto.startswith("m3u8") or fid.startswith("hls-") or "mpegurl" in ctype or (url and ".m3u8" in url):
+        return "m3u8"
+    if ext == "mp4" or "mp4" in ctype:
+        return "mp4"
+    if url and (url.endswith(".mp4") or ".mp4?" in url or "/mp4/" in url):
+        return "mp4"
+    if url and ("tikcdn.io" in url or "/video/tos/" in url):
+        return "mp4"
+    return None
+
+
+def variant_from_fx(item: dict[str, Any]) -> dict[str, Any]:
+    url = strip_query(item.get("url"))
+    width, height = res_from_url(url or "")
+    container = item.get("container")
+    if not container and (item.get("content_type") or "").endswith("mpegURL"):
+        container = "m3u8"
+    if not container and url and url.endswith(".mp4"):
+        container = "mp4"
+    return {
+        "url": url,
+        "width": width,
+        "height": height,
+        "bitrate": item.get("bitrate") or None,
+        "container": container,
+        "codec": item.get("codec"),
+        "content_type": item.get("content_type") or item.get("format"),
+    }
+
+
+def pick_best_url(variants: list[dict[str, Any]], fallback: str | None) -> str | None:
+    ranked = [v for v in variants if v.get("url")]
+    mp4s = [v for v in ranked if v.get("container") == "mp4"]
+    pool = mp4s or ranked
+    if pool:
+        pool.sort(key=lambda v: (v.get("height") or 0, v.get("bitrate") or 0), reverse=True)
+        return pool[0]["url"]
+    return fallback
+
+
+def photo_url(url: str | None) -> str | None:
+    base = strip_query(url)
+    if base and "pbs.twimg.com/media/" in base:
+        return base + "?name=orig"
+    return url
+
+
+def photo_ext(url: str) -> str:
+    parsed = urllib.parse.urlparse(url)
+    fmt = urllib.parse.parse_qs(parsed.query).get("format")
+    ext = (fmt[0] if fmt else Path(parsed.path).suffix.lstrip(".")).lower()
+    return ext if ext in PHOTO_EXTS else "jpg"
+
+
+def photo_entry(*, media_id: Any, width: int | None, height: int | None, url: str | None) -> dict[str, Any]:
+    return {"id": media_id, "type": "photo", "width": width, "height": height, "url": photo_url(url)}
+
+
+def video_entry(
+    *,
+    media_id: Any,
+    duration: float | None,
+    width: int | None,
+    height: int | None,
+    thumbnail_url: str | None,
+    variants: list[dict[str, Any]],
+    fallback_url: str | None,
+    media_type: str = "video",
+) -> dict[str, Any]:
+    url = pick_best_url(variants, fallback_url)
+    if url and (width is None or height is None):
+        w, h = res_from_url(url)
+        width = width or w
+        height = height or h
+    return {
+        "id": media_id,
+        "type": media_type,
+        "duration": duration,
+        "width": width,
+        "height": height,
+        "thumbnail_url": thumbnail_url,
+        "url": url,
+        "variants": variants,
+    }
+
+
+def result(
+    *,
+    platform: str,
+    item_id: str,
+    page_url: str | None,
+    source: str,
+    author: dict[str, Any] | None,
+    videos: list[dict[str, Any]],
+    photos: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    payload = {
+        "platform": platform,
+        "id": item_id,
+        "url": page_url,
+        "source": source,
+        "author": author or {},
+        "videos": videos,
+        "photos": photos or [],
+    }
+    if platform == "x":
+        payload["tweet_id"] = item_id
+    return payload
+
+
+def normalize_fx(payload: dict[str, Any]) -> dict[str, Any]:
+    tweet = payload.get("tweet") or payload
+    media = tweet.get("media") or {}
+    all_items = media.get("all") or media.get("videos") or []
+    videos = []
+    photos = []
+    for item in all_items:
+        if is_video(item):
+            variants = [variant_from_fx(v) for v in (item.get("formats") or item.get("variants") or [])]
+            if not variants and item.get("url"):
+                variants = [variant_from_fx(item)]
+            videos.append(
+                video_entry(
+                    media_id=item.get("id"),
+                    duration=item.get("duration"),
+                    width=item.get("width"),
+                    height=item.get("height"),
+                    thumbnail_url=strip_query(item.get("thumbnail_url")),
+                    variants=variants,
+                    fallback_url=strip_query(item.get("url")),
+                    media_type=item.get("type") or "video",
+                )
+            )
+        elif (item.get("type") or "").lower() in PHOTO_TYPES and item.get("url"):
+            photos.append(
+                photo_entry(
+                    media_id=item.get("id"),
+                    width=item.get("width"),
+                    height=item.get("height"),
+                    url=item.get("url"),
+                )
+            )
+    author = tweet.get("author") or {}
+    tweet_id = str(tweet.get("id") or "")
+    return result(
+        platform="x",
+        item_id=tweet_id,
+        page_url=tweet.get("url"),
+        source="fxtwitter",
+        author={"name": author.get("name"), "screen_name": author.get("screen_name")},
+        videos=videos,
+        photos=photos,
+    )
+
+
+def normalize_vx(payload: dict[str, Any]) -> dict[str, Any]:
+    videos = []
+    photos = []
+    for item in payload.get("media_extended") or []:
+        kind = (item.get("type") or "").lower()
+        if kind in PHOTO_TYPES:
+            if item.get("url"):
+                size = item.get("size") or {}
+                photos.append(
+                    photo_entry(
+                        media_id=item.get("id_str"),
+                        width=size.get("width"),
+                        height=size.get("height"),
+                        url=item.get("url"),
+                    )
+                )
+            continue
+        if kind not in VIDEO_TYPES:
+            continue
+        url = strip_query(item.get("url"))
+        size = item.get("size") or {}
+        width, height = size.get("width"), size.get("height")
+        variants = []
+        if url:
+            if width is None or height is None:
+                width, height = res_from_url(url)
+            variants.append(
+                {
+                    "url": url,
+                    "width": width,
+                    "height": height,
+                    "bitrate": None,
+                    "container": "mp4" if url.endswith(".mp4") else None,
+                    "codec": None,
+                    "content_type": None,
+                }
+            )
+        millis = item.get("duration_millis")
+        videos.append(
+            video_entry(
+                media_id=item.get("id_str"),
+                duration=(millis / 1000) if millis else None,
+                width=width,
+                height=height,
+                thumbnail_url=strip_query(item.get("thumbnail_url")),
+                variants=variants,
+                fallback_url=url,
+                media_type=kind or "video",
+            )
+        )
+    screen = payload.get("user_screen_name")
+    tweet_id = str(payload.get("tweetID") or "")
+    return result(
+        platform="x",
+        item_id=tweet_id,
+        page_url=payload.get("tweetURL") or (f"https://x.com/{screen}/status/{tweet_id}" if screen else None),
+        source="vxtwitter",
+        author={"name": payload.get("user_name"), "screen_name": screen},
+        videos=videos,
+        photos=photos,
+    )
+
+
+def parse_ytdlp_stdout(stdout: str) -> list[dict[str, Any]]:
+    raw = stdout.strip()
+    if not raw:
+        return []
+    try:
+        obj = json.loads(raw)
+        if obj.get("_type") == "playlist":
+            return [e for e in (obj.get("entries") or []) if e]
+        return [obj]
+    except json.JSONDecodeError:
+        entries = []
+        for line in raw.splitlines():
+            line = line.strip()
+            if line:
+                entries.append(json.loads(line))
+        return entries
+
+
+def normalize_ytdlp_entry(payload: dict[str, Any]) -> dict[str, Any]:
+    variants = []
+    for item in payload.get("formats") or []:
+        url = item.get("url")
+        if not url or item.get("vcodec") == "none":
+            continue
+        container = guess_container(
+            url,
+            ext=item.get("ext"),
+            protocol=item.get("protocol"),
+            fmt_id=str(item.get("format_id") or ""),
+        )
+        if container not in {"mp4", "m3u8"}:
+            continue
+        variants.append(
+            {
+                "url": url,
+                "width": item.get("width"),
+                "height": item.get("height"),
+                "bitrate": int(item["tbr"] * 1000) if item.get("tbr") else item.get("vbr"),
+                "container": container,
+                "codec": item.get("vcodec"),
+                "content_type": None,
+            }
+        )
+    return video_entry(
+        media_id=payload.get("id"),
+        duration=payload.get("duration"),
+        width=payload.get("width"),
+        height=payload.get("height"),
+        thumbnail_url=payload.get("thumbnail"),
+        variants=variants,
+        fallback_url=payload.get("url"),
+    )
+
+
+def normalize_ytdlp(
+    entries: list[dict[str, Any]],
+    *,
+    platform: str,
+    item_id: str,
+    page_url: str,
+    source: str = "yt-dlp",
+) -> dict[str, Any]:
+    videos = [normalize_ytdlp_entry(e) for e in entries]
+    videos = [v for v in videos if v.get("url") or v.get("variants")]
+    first = entries[0] if entries else {}
+    return result(
+        platform=platform,
+        item_id=item_id or str(first.get("id") or ""),
+        page_url=page_url,
+        source=source,
+        author={
+            "name": first.get("uploader") or first.get("channel") or first.get("creator"),
+            "screen_name": first.get("uploader_id") or first.get("channel_id"),
+        },
+        videos=videos,
+    )
+
+
+def fetch_ytdlp(page_url: str, *, platform: str, item_id: str) -> dict[str, Any]:
+    ytdlp = which("yt-dlp")
+    if not ytdlp:
+        raise RuntimeError("yt-dlp: not installed")
+    log(f"try  yt-dlp  {page_url}")
+    result_proc = subprocess.run(
+        [ytdlp, "--dump-json", "--no-download", "--no-warnings", page_url],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    entries = parse_ytdlp_stdout(result_proc.stdout)
+    info = normalize_ytdlp(entries, platform=platform, item_id=item_id, page_url=page_url)
+    if not info["videos"]:
+        raise RuntimeError("yt-dlp returned no videos")
+    return info
+
+
+def parse_status_id(raw: str) -> str:
+    text = raw.strip()
+    if BARE_ID_RE.fullmatch(text):
+        return text
+    match = STATUS_RE.search(text)
+    if match:
+        return match.group(1)
+    die(f"Cannot parse a tweet ID from: {raw}")
+
+
+def fetch_x(tweet_id: str) -> dict[str, Any]:
+    errors: list[str] = []
+    tweet_url = f"https://x.com/i/status/{tweet_id}"
+    log(f"parse  x/{tweet_id}")
+
+    try:
+        payload = http_json(f"https://api.fxtwitter.com/status/{tweet_id}")
+        if payload.get("code") not in (None, 200):
+            raise RuntimeError(payload.get("message") or json.dumps(payload, ensure_ascii=False)[:200])
+        info = normalize_fx(payload)
+        log(f"hit  fxtwitter  videos {len(info['videos'])}  photos {len(info['photos'])}")
+        return info
+    except Exception as exc:
+        errors.append(f"fxtwitter: {exc}")
+        log(f"fail  fxtwitter  {exc}")
+
+    try:
+        payload = http_json(f"https://api.vxtwitter.com/Twitter/status/{tweet_id}")
+        if payload.get("error"):
+            raise RuntimeError(payload["error"])
+        info = normalize_vx(payload)
+        log(f"hit  vxtwitter  videos {len(info['videos'])}  photos {len(info['photos'])}")
+        return info
+    except Exception as exc:
+        errors.append(f"vxtwitter: {exc}")
+        log(f"fail  vxtwitter  {exc}")
+
+    try:
+        info = fetch_ytdlp(tweet_url, platform="x", item_id=tweet_id)
+        log(f"hit  yt-dlp  videos {len(info['videos'])}")
+        return info
+    except Exception as exc:
+        errors.append(f"yt-dlp: {exc}")
+        log(f"fail  yt-dlp  {exc}")
+
+    die("Extraction failed:\n  " + "\n  ".join(errors))
+
+
+def parse_tiktok(raw: str) -> tuple[str, str]:
+    text = raw.strip()
+    match = TIKTOK_VIDEO_RE.search(text)
+    if match:
+        video_id = match.group(1)
+        page_url = text if text.startswith("http") else "https://" + text
+        return video_id, page_url
+    if TIKTOK_SHORT_RE.search(text):
+        resolved = resolve_url(text)
+        match = TIKTOK_VIDEO_RE.search(resolved)
+        if match:
+            return match.group(1), resolved
+        die(f"Short link did not resolve to a video ID: {raw} -> {resolved}")
+    die(f"Cannot parse a TikTok video ID from: {raw}")
+
+
+def tiktok_oembed(page_url: str) -> dict[str, Any]:
+    encoded = urllib.parse.quote(page_url, safe="")
+    data = http_json(f"https://www.tiktok.com/oembed?url={encoded}")
+    return {
+        "title": data.get("title"),
+        "author": {
+            "name": data.get("author_name"),
+            "screen_name": data.get("author_unique_id"),
+        },
+        "thumbnail_url": data.get("thumbnail_url"),
+        "width": data.get("thumbnail_width"),
+        "height": data.get("thumbnail_height"),
+        "url": page_url,
+    }
+
+
+def apply_meta(info: dict[str, Any], meta: dict[str, Any] | None) -> dict[str, Any]:
+    if not meta:
+        return info
+    author = info.get("author") or {}
+    meta_author = meta.get("author") or {}
+    if not author.get("name"):
+        author["name"] = meta_author.get("name")
+    if not author.get("screen_name"):
+        author["screen_name"] = meta_author.get("screen_name")
+    info["author"] = author
+    if not info.get("url"):
+        info["url"] = meta.get("url")
+    thumb = meta.get("thumbnail_url")
+    width, height = meta.get("width"), meta.get("height")
+    for item in info.get("videos") or []:
+        if thumb and not item.get("thumbnail_url"):
+            item["thumbnail_url"] = thumb
+        if width and not item.get("width"):
+            item["width"] = width
+        if height and not item.get("height"):
+            item["height"] = height
+    return info
+
+
+def fetch_tiktok_ssstik(page_url: str, video_id: str) -> dict[str, Any]:
+    home = http_text("https://ssstik.io/")
+    token_m = re.search(r"s_tt\s*=\s*'([^']+)'", home)
+    path_m = re.search(r"s_furl\s*=\s*'([^']+)'", home)
+    if not token_m:
+        raise RuntimeError("ssstik: token not found")
+    path = path_m.group(1) if path_m else "abc"
+    html = http_text(
+        f"https://ssstik.io/{path}?url=dl",
+        data={"id": page_url, "locale": "en", "tt": token_m.group(1)},
+        headers={
+            "HX-Request": "true",
+            "HX-Current-URL": "https://ssstik.io/",
+            "HX-Target": "target",
+            "Origin": "https://ssstik.io",
+            "Referer": "https://ssstik.io/",
+        },
+    )
+    hrefs = re.findall(r'href="(https://tikcdn\.io/ssstik/[^"]+)"', html)
+    hrefs = [htmlmod.unescape(u) for u in hrefs if "/ssstik/m/" not in u]
+    if not hrefs:
+        raise RuntimeError("ssstik: no video URL returned")
+    name_m = re.search(r"<h2>([^<]+)</h2>", html)
+    variants = [
+        {
+            "url": hrefs[0],
+            "width": None,
+            "height": None,
+            "bitrate": None,
+            "container": "mp4",
+            "codec": None,
+            "content_type": "video/mp4",
+        }
+    ]
+    return result(
+        platform="tiktok",
+        item_id=video_id,
+        page_url=page_url,
+        source="ssstik",
+        author={"name": htmlmod.unescape(name_m.group(1)).strip() if name_m else None, "screen_name": None},
+        videos=[
+            video_entry(
+                media_id=video_id,
+                duration=None,
+                width=None,
+                height=None,
+                thumbnail_url=None,
+                variants=variants,
+                fallback_url=hrefs[0],
+            )
+        ],
+    )
+
+
+def fetch_tiktok_tikwm(page_url: str, video_id: str) -> dict[str, Any]:
+    encoded = urllib.parse.quote(page_url, safe="")
+    payload = http_json(f"https://www.tikwm.com/api/?url={encoded}&hd=1")
+    if payload.get("code") not in (None, 0):
+        raise RuntimeError(payload.get("msg") or json.dumps(payload, ensure_ascii=False)[:200])
+    data = payload.get("data") or {}
+    variants = []
+    for key, label in (("hdplay", "hd"), ("play", "nwm"), ("wmplay", "wm")):
+        url = data.get(key)
+        if not url:
+            continue
+        variants.append(
+            {
+                "url": url,
+                "width": None,
+                "height": None,
+                "bitrate": None,
+                "container": "mp4",
+                "codec": None,
+                "content_type": "video/mp4",
+                "label": label,
+            }
+        )
+    if not variants:
+        raise RuntimeError("tikwm: no video URL returned")
+    author = data.get("author") or {}
+    duration = data.get("duration")
+    return result(
+        platform="tiktok",
+        item_id=str(data.get("id") or video_id),
+        page_url=page_url,
+        source="tikwm",
+        author={"name": author.get("nickname"), "screen_name": author.get("unique_id")},
+        videos=[
+            video_entry(
+                media_id=video_id,
+                duration=float(duration) if duration is not None else None,
+                width=None,
+                height=None,
+                thumbnail_url=data.get("cover") or data.get("origin_cover"),
+                variants=variants,
+                fallback_url=variants[0]["url"],
+            )
+        ],
+    )
+
+
+def fetch_tiktok_embed(video_id: str, page_url: str) -> dict[str, Any]:
+    html = http_text(f"https://www.tiktok.com/embed/v2/{video_id}")
+    match = re.search(
+        r'id="__FRONTITY_CONNECT_STATE__"[^>]*>\s*(\{.*?\})\s*</script>',
+        html,
+        re.S,
+    )
+    if not match:
+        raise RuntimeError("embed: FRONTITY state not found")
+    data = json.loads(match.group(1))
+    key = f"/embed/v2/{video_id}"
+    video_data = (((data.get("source") or {}).get("data") or {}).get(key) or {}).get("videoData") or {}
+    item = video_data.get("itemInfos") or {}
+    video = item.get("video") or {}
+    urls = video.get("urls") or []
+    if not urls:
+        raise RuntimeError("embed: no video URL found")
+    meta = video.get("videoMeta") or {}
+    author = video_data.get("authorInfos") or {}
+    variants = [
+        {
+            "url": urls[0],
+            "width": meta.get("width"),
+            "height": meta.get("height"),
+            "bitrate": None,
+            "container": guess_container(urls[0]) or "mp4",
+            "codec": None,
+            "content_type": "video/mp4",
+        }
+    ]
+    duration = meta.get("duration")
+    return result(
+        platform="tiktok",
+        item_id=str(item.get("id") or video_id),
+        page_url=page_url,
+        source="tiktok-embed",
+        author={"name": author.get("nickName"), "screen_name": author.get("uniqueId")},
+        videos=[
+            video_entry(
+                media_id=video_id,
+                duration=float(duration) if duration is not None else None,
+                width=meta.get("width"),
+                height=meta.get("height"),
+                thumbnail_url=(item.get("covers") or [None])[0],
+                variants=variants,
+                fallback_url=urls[0],
+            )
+        ],
+    )
+
+
+def fetch_tiktok(page_url: str, video_id: str) -> dict[str, Any]:
+    errors: list[str] = []
+    log(f"parse  tiktok/{video_id}")
+    meta = None
+    try:
+        meta = tiktok_oembed(page_url)
+        log(f"hit  oembed  {meta.get('author', {}).get('screen_name') or '-'}")
+    except Exception as exc:
+        errors.append(f"oembed: {exc}")
+        log(f"fail  oembed  {exc}")
+
+    extractors = (
+        ("ssstik", lambda: fetch_tiktok_ssstik(page_url, video_id)),
+        ("tikwm", lambda: fetch_tiktok_tikwm(page_url, video_id)),
+        ("embed", lambda: fetch_tiktok_embed(video_id, page_url)),
+        ("yt-dlp", lambda: fetch_ytdlp(page_url, platform="tiktok", item_id=video_id)),
+    )
+    for name, fn in extractors:
+        try:
+            info = apply_meta(fn(), meta)
+            if info.get("videos") and any(v.get("url") for v in info["videos"]):
+                log(f"hit  {name}  videos {len(info['videos'])}")
+                return info
+            raise RuntimeError("no downloadable URL")
+        except Exception as exc:
+            errors.append(f"{name}: {exc}")
+            log(f"fail  {name}  {exc}")
+    die("Extraction failed:\n  " + "\n  ".join(errors))
+
+
+def detect(raw: str) -> tuple[str, str, str]:
+    text = raw.strip()
+    if TIKTOK_VIDEO_RE.search(text) or TIKTOK_SHORT_RE.search(text):
+        video_id, page_url = parse_tiktok(text)
+        return "tiktok", video_id, page_url
+    if STATUS_RE.search(text) or BARE_ID_RE.fullmatch(text):
+        tweet_id = parse_status_id(text)
+        return "x", tweet_id, f"https://x.com/i/status/{tweet_id}"
+    if re.match(r"https?://", text, re.I):
+        return "generic", text, text
+    die(f"Unrecognized URL: {raw}")
+
+
+def fetch(raw: str) -> dict[str, Any]:
+    platform, ident, page_url = detect(raw)
+    if platform == "tiktok":
+        return fetch_tiktok(page_url, ident)
+    if platform == "x":
+        return fetch_x(ident)
+    try:
+        info = fetch_ytdlp(page_url, platform="generic", item_id="")
+        log(f"hit  yt-dlp  videos {len(info['videos'])}")
+        return info
+    except Exception as exc:
+        die(f"Extraction failed:\n  yt-dlp: {exc}")
+
+
+def attach_head(info: dict[str, Any], all_variants: bool) -> None:
+    seen: dict[str, dict[str, Any]] = {}
+
+    def probe(url: str | None) -> None:
+        if not url or not url.startswith("http") or url in seen:
+            return
+        log(f"HEAD  {url}")
+        try:
+            seen[url] = http_head(url)
+        except (urllib.error.URLError, TimeoutError, ValueError) as exc:
+            seen[url] = {"status": None, "content_type": None, "bytes": None, "error": str(exc)}
+            log(f"HEAD  failed  {exc}")
+
+    for item in info["videos"]:
+        probe(item.get("url"))
+        if all_variants:
+            for variant in item.get("variants") or []:
+                probe(variant.get("url"))
+        if item.get("url") in seen:
+            item["head"] = seen[item["url"]]
+        if all_variants:
+            for variant in item.get("variants") or []:
+                if variant.get("url") in seen:
+                    variant["head"] = seen[variant["url"]]
+
+    for item in info.get("photos") or []:
+        probe(item.get("url"))
+        if item.get("url") in seen:
+            item["head"] = seen[item["url"]]
+
+
+def mp4_variants(item: dict[str, Any]) -> list[dict[str, Any]]:
+    variants = [v for v in (item.get("variants") or []) if v.get("url") and v.get("container") == "mp4"]
+    variants.sort(key=lambda v: (v.get("height") or 0, v.get("bitrate") or 0), reverse=True)
+    return variants
+
+
+def other_variants(item: dict[str, Any]) -> list[dict[str, Any]]:
+    return [v for v in (item.get("variants") or []) if v.get("url") and v.get("container") != "mp4"]
+
+
+def print_video(item: dict[str, Any], index: int | None, verbose: bool) -> None:
+    res = fmt_res(item.get("width"), item.get("height"))
+    duration = fmt_duration(item.get("duration"), exact=verbose)
+    head = item.get("head") or {}
+    size = fmt_bytes(head.get("bytes")) if head.get("bytes") is not None else None
+    bits = [res, duration]
+    if size:
+        bits.append(size)
+    if verbose and item.get("type") and item["type"] != "video":
+        bits.append(item["type"])
+    header = "  ".join(bit for bit in bits if bit != "-") or "Video"
+    if index is not None:
+        print(f"Video {index}  {header}")
+    else:
+        print(header)
+    if item.get("url"):
+        extra = ""
+        if verbose and head.get("status"):
+            extra = f"  HTTP {head['status']}"
+        print(f"{item['url']}{extra}")
+    if verbose and item.get("thumbnail_url"):
+        print(f"Cover  {item['thumbnail_url']}")
+
+    qualities = mp4_variants(item)
+    extras = other_variants(item) if verbose else []
+    if len(qualities) <= 1 and not extras:
+        return
+    print("Qualities")
+    for variant in qualities:
+        vhead = variant.get("head") or {}
+        size = fmt_bytes(vhead.get("bytes")) if vhead.get("bytes") is not None else None
+        cols = [
+            f"{fmt_res(variant.get('width'), variant.get('height')):<10}",
+            f"{fmt_bitrate(variant.get('bitrate')):<12}",
+        ]
+        if size:
+            cols.append(f"{size:<10}")
+        cols.append(variant["url"])
+        print("  " + "  ".join(cols))
+    for variant in extras:
+        print(
+            f"  {fmt_res(variant.get('width'), variant.get('height')):<10}  "
+            f"{(variant.get('container') or '-'):<12}  {variant['url']}"
+        )
+
+
+def print_photo(item: dict[str, Any], index: int | None, verbose: bool) -> None:
+    head = item.get("head") or {}
+    bits = [fmt_res(item.get("width"), item.get("height"))]
+    if head.get("bytes") is not None:
+        bits.append(fmt_bytes(head["bytes"]))
+    header = "  ".join(bit for bit in bits if bit != "-")
+    label = f"Photo {index}" if index is not None else "Photo"
+    print(f"{label}  {header}".rstrip())
+    extra = f"  HTTP {head['status']}" if verbose and head.get("status") else ""
+    print(f"{item['url']}{extra}")
+
+
+def print_human(info: dict[str, Any], verbose: bool) -> None:
+    videos = info.get("videos") or []
+    photos = info.get("photos") or []
+    if not videos and not photos:
+        die("No downloadable videos or photos")
+    if verbose:
+        author = info.get("author") or {}
+        screen = author.get("screen_name")
+        who = author.get("name") or "-"
+        if screen:
+            who = f"{who} (@{screen})"
+        kind = "Tweet" if info.get("platform") == "x" else "Page"
+        print(f"{kind}  {info.get('url') or info.get('id')}")
+        print(f"Source  {info.get('source')}  {who}")
+        print()
+    numbered = len(videos) + len(photos) > 1
+    for i, item in enumerate(videos, 1):
+        if i > 1:
+            print()
+        print_video(item, i if numbered else None, verbose)
+    for i, item in enumerate(photos, 1):
+        if videos or i > 1:
+            print()
+        print_photo(item, i if len(photos) > 1 else None, verbose)
+
+
+def json_out(info: dict[str, Any], verbose: bool) -> dict[str, Any]:
+    payload: dict[str, Any] = {
+        "platform": info.get("platform"),
+        "id": info.get("id") or info.get("tweet_id"),
+        "source": info.get("source"),
+        "videos": info.get("videos") or [],
+        "photos": info.get("photos") or [],
+    }
+    if info.get("tweet_id"):
+        payload["tweet_id"] = info.get("tweet_id")
+    if verbose:
+        payload["url"] = info.get("url")
+        payload["author"] = info.get("author")
+    return payload
+
+
+def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog=prog or Path(sys.argv[0]).name,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description=(
+            "Extract direct video/photo URLs from a page, or download them\n"
+            "(videos at the highest resolution, photos at original size).\n"
+            "X/Twitter and TikTok use dedicated extractors; other sites fall back to yt-dlp.\n"
+            "Photos are supported on X/Twitter. HLS (m3u8) downloads require ffmpeg."
+        ),
+        epilog=textwrap.dedent(
+            """\
+            filenames:
+              single item     {platform}-{id}.mp4 / {platform}-{id}.jpg
+              multiple items  {platform}-{id}-N.{ext} (videos first, then photos)
+              -o takes a directory, not a file path
+
+            examples:
+              %(prog)s 'https://x.com/i/status/1234567890'
+                  list direct URLs (no download)
+              %(prog)s 1234567890
+                  a bare X/Twitter status ID also works
+              %(prog)s -d 'https://www.tiktok.com/@user/video/7'
+                  download the best quality into the current directory
+              %(prog)s -d 'https://x.com/user/status/1234567890'
+                  download every video and original photo in a tweet
+              %(prog)s -o ~/Movies 'https://x.com/i/status/1234567890'
+                  download into a directory (-o implies --download)
+              %(prog)s --json -o /tmp/videos 'https://...'
+                  JSON output, including saved file paths
+            """
+        ),
+    )
+    parser.add_argument("-V", "--version", action="version", version=f"%(prog)s {__version__}")
+    parser.add_argument("url", help="page URL; a bare X/Twitter status ID also works")
+    parser.add_argument("--json", action="store_true", help="print JSON; includes saved paths under files when downloading")
+    parser.add_argument("-v", "--verbose", action="store_true", help="log extraction steps and list every quality variant")
+    parser.add_argument("--no-check", action="store_true", help="skip HEAD probes of direct URLs (size/reachability)")
+    parser.add_argument("-d", "--download", action="store_true", help="download all videos (best quality) and photos (original) into the current directory")
+    parser.add_argument(
+        "-o",
+        "--output-dir",
+        metavar="DIR",
+        help="output directory (default: current directory; implies --download)",
+    )
+    return parser
+
+
+def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+    return build_parser().parse_args(argv)
+
+
+def resolve_output_dir(args: argparse.Namespace) -> Path | None:
+    if not args.download and not args.output_dir:
+        return None
+    return Path(args.output_dir or ".").expanduser()
+
+
+def safe_filename_part(text: str) -> str:
+    cleaned = re.sub(r"[^\w.-]+", "_", text, flags=re.ASCII)
+    cleaned = cleaned.strip("._") or "video"
+    return cleaned[:80]
+
+
+def output_filename(info: dict[str, Any], *, index: int, total: int, ext: str) -> str:
+    platform = safe_filename_part(str(info.get("platform") or "video"))
+    ident = safe_filename_part(str(info.get("id") or info.get("tweet_id") or "video"))
+    if total > 1:
+        return f"{platform}-{ident}-{index}.{ext}"
+    return f"{platform}-{ident}.{ext}"
+
+
+def fmt_elapsed(seconds: float) -> str:
+    if seconds < 60:
+        return f"{seconds:.1f}s"
+    m, s = divmod(int(round(seconds)), 60)
+    return f"{m}m {s:02d}s"
+
+
+def display_path(path: Path) -> str:
+    text = str(path.resolve())
+    home = str(Path.home())
+    if text == home or text.startswith(home + os.sep):
+        return "~" + text[len(home):]
+    return text
+
+
+class Progress:
+    def __init__(self, stream: Any = None, *, enabled: bool | None = None) -> None:
+        self.stream = stream or sys.stderr
+        if enabled is None:
+            enabled = bool(getattr(self.stream, "isatty", lambda: False)())
+        self.enabled = enabled
+        self.color = enabled and not os.environ.get("NO_COLOR") and os.environ.get("TERM") != "dumb"
+        self.name_width = 0
+        self.meta_width = 0
+        self.name = ""
+        self.started = 0.0
+        self.drawn = 0.0
+        self.frame = 0
+        self.active = False
+
+    def style(self, text: str, code: str) -> str:
+        return f"\x1b[{code}m{text}\x1b[0m" if self.color and text else text
+
+    def _write(self, line: str, *, final: bool) -> None:
+        prefix = "\r\x1b[2K" if self.active else ""
+        self.stream.write(prefix + line + ("\n" if final else ""))
+        self.stream.flush()
+        self.active = not final
+
+    def _name(self, width: int) -> str:
+        name = self.name
+        if len(name) > width:
+            name = name[: max(width - 1, 1)] + "…"
+        return name.ljust(width)
+
+    def header(self, label: str, detail: str, names: list[str], metas: list[str] | None = None) -> None:
+        if not self.enabled:
+            return
+        self.name_width = max((len(n) for n in names), default=0)
+        self.meta_width = max((len(m) for m in metas or []), default=0)
+        self._write(f"  {self.style('vurl', '1;36')}  {label} {self.style('· ' + detail, '2')}", final=True)
+        self._write("", final=True)
+
+    def start(self, name: str) -> None:
+        self.name = name
+        self.started = time.monotonic()
+        self.drawn = 0.0
+        if self.enabled:
+            self.update(0, force=True)
+
+    def _bar(self, ratio: float, width: int) -> str:
+        filled = ratio * width
+        full = int(filled)
+        head = "╸" if full < width and filled - full >= 0.5 else ""
+        rest = width - full - len(head)
+        return self.style("━" * full + head, "36") + self.style("━" * rest, "90")
+
+    def update(
+        self,
+        done: int,
+        total: int | None = None,
+        *,
+        seconds: float | None = None,
+        duration: float | None = None,
+        force: bool = False,
+    ) -> None:
+        if not self.enabled:
+            return
+        now = time.monotonic()
+        if not force and now - self.drawn < 0.08:
+            return
+        self.drawn = now
+        self.frame += 1
+        ratio = None
+        if total:
+            ratio = min(done / total, 1.0)
+        elif duration and seconds is not None:
+            ratio = min(seconds / duration, 0.99)
+        elapsed = now - self.started
+        pct = f"{ratio * 100:3.0f}%" if ratio is not None else ""
+        if seconds is not None:
+            size = fmt_duration(seconds) + (f" / {fmt_duration(duration)}" if duration else "")
+            speed = ""
+        else:
+            size = fmt_bytes(done) if done else ""
+            speed = f"{fmt_bytes(int(done / elapsed))}/s" if done and elapsed > 0.05 else ""
+        tail = [t for t in (pct, size, speed) if t]
+        tail_len = len("  ".join(tail))
+        cols = shutil.get_terminal_size((80, 24)).columns - 1
+        name_w = max(min(self.name_width, cols - 4 - 3 - tail_len - 12), 8)
+        bar_w = min(cols - 4 - name_w - 3 - 2 - tail_len, 30)
+        spin = SPINNER[self.frame % len(SPINNER)]
+        line = f"  {self.style(spin, '36')} {self._name(name_w)}   "
+        if ratio is not None and bar_w >= 10:
+            line += self._bar(ratio, bar_w) + "  "
+        styled = [pct] if pct else []
+        styled += [self.style(t, "2") for t in tail[1 if pct else 0:]]
+        line += "  ".join(styled)
+        self._write(line.rstrip(), final=False)
+
+    def _final_name(self) -> str:
+        cols = shutil.get_terminal_size((80, 24)).columns - 1
+        return self._name(max(min(self.name_width, cols - 30), 8))
+
+    def done(self, meta: str, size: int | None) -> None:
+        if not self.enabled:
+            return
+        tail = self.style(meta.ljust(self.meta_width), "2")
+        if size is not None:
+            tail += "   " + self.style(fmt_bytes(size), "2")
+        self._write(f"  {self.style('✓', '32')} {self._final_name()}   {tail}".rstrip(), final=True)
+
+    def fail(self, message: str) -> None:
+        if not self.enabled:
+            return
+        self._write(f"  {self.style('✗', '31')} {self._final_name()}   {self.style(message, '31')}", final=True)
+
+    def summary(self, count: int, total_bytes: int, elapsed: float, output_dir: Path) -> None:
+        if not self.enabled:
+            return
+        noun = "file" if count == 1 else "files"
+        bits = self.style(f" · {fmt_bytes(total_bytes)} · {fmt_elapsed(elapsed)} ", "2")
+        self._write("", final=True)
+        self._write(
+            f"  {self.style('Saved', '1;32')} {count} {noun}{bits}{self.style('→', '2')} {display_path(output_dir)}",
+            final=True,
+        )
+
+
+def media_label(info: dict[str, Any]) -> str:
+    platform = info.get("platform")
+    screen = (info.get("author") or {}).get("screen_name")
+    if platform == "x":
+        return f"x.com/{screen}" if screen else f"x.com/i/status/{info.get('id')}"
+    if platform == "tiktok":
+        return f"tiktok.com/@{screen}" if screen else "tiktok.com"
+    return urllib.parse.urlparse(info.get("url") or "").netloc or str(platform or "-")
+
+
+def count_label(videos: int, photos: int) -> str:
+    bits = []
+    if videos:
+        bits.append(f"{videos} video{'s' if videos != 1 else ''}")
+    if photos:
+        bits.append(f"{photos} photo{'s' if photos != 1 else ''}")
+    return " · ".join(bits)
+
+
+def download_http(url: str, dest: Path, progress: Progress | None = None) -> None:
+    progress = progress or Progress(enabled=False)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part")
+    log(f"GET   {url}")
+    try:
+        with http_open(url, headers=extra_headers_for(url)) as resp:
+            length = resp.headers.get("Content-Length")
+            total = int(length) if length and length.isdigit() else None
+            done = 0
+            with part.open("wb") as fh:
+                while True:
+                    chunk = resp.read(CHUNK)
+                    if not chunk:
+                        break
+                    fh.write(chunk)
+                    done += len(chunk)
+                    progress.update(done, total)
+            progress.update(done, total or done, force=True)
+        part.replace(dest)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+
+def download_hls(url: str, dest: Path, progress: Progress | None = None, duration: float | None = None) -> None:
+    progress = progress or Progress(enabled=False)
+    ffmpeg = which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required for m3u8 streams")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part.mp4")
+    hdrs = {"User-Agent": UA, **extra_headers_for(url)}
+    header_blob = "".join(f"{k}: {v}\r\n" for k, v in hdrs.items())
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-nostats",
+        "-progress",
+        "pipe:1",
+        "-headers",
+        header_blob,
+        "-i",
+        url,
+        "-c",
+        "copy",
+        "-movflags",
+        "+faststart",
+        str(part),
+    ]
+    log(" ".join(cmd))
+    proc = None
+    try:
+        with tempfile.TemporaryFile() as errf:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, text=True)
+            size, seconds = 0, None
+            assert proc.stdout is not None
+            for line in proc.stdout:
+                key, _, value = line.strip().partition("=")
+                if key == "total_size" and value.isdigit():
+                    size = int(value)
+                elif key == "out_time_us" and value.isdigit():
+                    seconds = int(value) / 1_000_000
+                elif key == "progress":
+                    progress.update(size, seconds=seconds, duration=duration)
+            code = proc.wait()
+            if code:
+                errf.seek(0)
+                lines = errf.read().decode("utf-8", "replace").strip().splitlines()
+                detail = f": {lines[-1]}" if lines else ""
+                raise RuntimeError(f"ffmpeg exited with {code}{detail}")
+        part.replace(dest)
+    except BaseException:
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        part.unlink(missing_ok=True)
+        dest.unlink(missing_ok=True)
+        raise
+
+
+def download_one(
+    url: str,
+    dest: Path,
+    *,
+    container: str | None,
+    progress: Progress | None = None,
+    duration: float | None = None,
+) -> None:
+    kind = container or guess_container(url)
+    try:
+        if kind == "m3u8":
+            download_hls(url, dest, progress, duration)
+        else:
+            download_http(url, dest, progress)
+    except Exception as exc:
+        if progress and progress.enabled:
+            progress.fail(str(exc))
+            raise SystemExit(1)
+        die(f"Download failed: {exc}")
+
+
+def pick_download_variant(item: dict[str, Any]) -> dict[str, Any] | None:
+    variants = [v for v in (item.get("variants") or []) if v.get("url")]
+    if variants:
+        variants.sort(
+            key=lambda v: (
+                v.get("height") or 0,
+                1 if v.get("container") == "mp4" else 0,
+                v.get("bitrate") or 0,
+            ),
+            reverse=True,
+        )
+        return variants[0]
+    url = item.get("url")
+    if not url:
+        return None
+    return {
+        "url": url,
+        "container": guess_container(url),
+        "width": item.get("width"),
+        "height": item.get("height"),
+    }
+
+
+def download_all(info: dict[str, Any], output_dir: Path) -> list[Path]:
+    videos = info.get("videos") or []
+    photos = [p for p in (info.get("photos") or []) if p.get("url")]
+    if not videos and not photos:
+        die("No downloadable videos or photos")
+    if output_dir.exists() and not output_dir.is_dir():
+        die(f"Not a directory: {output_dir}")
+    output_dir.mkdir(parents=True, exist_ok=True)
+    total = len(videos) + len(photos)
+    jobs: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
+    for i, item in enumerate(videos, 1):
+        variant = pick_download_variant(item)
+        if not variant:
+            die(f"Video {i} has no downloadable URL")
+        jobs.append((item, variant, output_dir / output_filename(info, index=i, total=total, ext="mp4")))
+    for i, item in enumerate(photos, len(videos) + 1):
+        variant = {"url": item["url"], "container": "photo", "width": item.get("width"), "height": item.get("height")}
+        jobs.append((item, variant, output_dir / output_filename(info, index=i, total=total, ext=photo_ext(item["url"]))))
+
+    def res_label(item: dict[str, Any], variant: dict[str, Any]) -> str:
+        width = variant.get("width") or item.get("width")
+        height = variant.get("height") or item.get("height")
+        return f"{width}×{height}" if width and height else ""
+
+    progress = Progress()
+    progress.header(
+        media_label(info),
+        count_label(len(videos), len(photos)),
+        [d.name for _, _, d in jobs],
+        [res_label(item, variant) for item, variant, _ in jobs],
+    )
+    started = time.monotonic()
+    saved: list[Path] = []
+    total_bytes = 0
+    for item, variant, dest in jobs:
+        url = variant["url"]
+        log(f"download  {url}  ->  {dest}")
+        progress.start(dest.name)
+        try:
+            download_one(
+                url,
+                dest,
+                container=variant.get("container") or guess_container(url),
+                progress=progress,
+                duration=item.get("duration"),
+            )
+        except KeyboardInterrupt:
+            progress.fail("cancelled")
+            raise SystemExit(130)
+        size = dest.stat().st_size if dest.exists() else None
+        total_bytes += size or 0
+        progress.done(res_label(item, variant), size)
+        item["path"] = str(dest)
+        saved.append(dest)
+    progress.summary(len(saved), total_bytes, time.monotonic() - started, output_dir)
+    return saved
+
+
+def main(argv: list[str] | None = None) -> None:
+    try:
+        _main(argv)
+    except KeyboardInterrupt:
+        die("Cancelled", 130)
+
+
+def _main(argv: list[str] | None = None) -> None:
+    global VERBOSE
+    args = parse_args(argv)
+    VERBOSE = args.verbose
+    output_dir = resolve_output_dir(args)
+
+    info = fetch(args.url)
+    if not args.no_check and output_dir is None:
+        attach_head(info, all_variants=args.verbose)
+    if output_dir is not None:
+        files = download_all(info, output_dir)
+        if args.json:
+            payload = json_out(info, args.verbose)
+            payload["files"] = [str(p) for p in files]
+            json.dump(payload, sys.stdout, ensure_ascii=False, indent=2)
+            sys.stdout.write("\n")
+            return
+        if not (Progress().enabled and sys.stdout.isatty()):
+            for path in files:
+                print(path)
+        return
+    if args.json:
+        json.dump(json_out(info, args.verbose), sys.stdout, ensure_ascii=False, indent=2)
+        sys.stdout.write("\n")
+        return
+    print_human(info, args.verbose)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,378 @@
+#!/usr/bin/env python3
+from __future__ import annotations
+
+import http.server
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import threading
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parent
+loader = importlib.machinery.SourceFileLoader("vurl", str(ROOT / "vurl"))
+spec = importlib.util.spec_from_loader("vurl", loader)
+assert spec is not None
+vurl = importlib.util.module_from_spec(spec)
+loader.exec_module(vurl)
+
+
+class FilenameTests(unittest.TestCase):
+    def test_single_video(self) -> None:
+        name = vurl.output_filename({"platform": "x", "id": "123"}, index=1, total=1, ext="mp4")
+        self.assertEqual(name, "x-123.mp4")
+
+    def test_multiple_videos_are_numbered(self) -> None:
+        name = vurl.output_filename({"platform": "tiktok", "id": "999"}, index=2, total=2, ext="mp4")
+        self.assertEqual(name, "tiktok-999-2.mp4")
+
+    def test_sanitizes_id(self) -> None:
+        name = vurl.output_filename({"platform": "generic", "id": "a/b c"}, index=1, total=1, ext="mp4")
+        self.assertEqual(name, "generic-a_b_c.mp4")
+
+
+class HelpTests(unittest.TestCase):
+    def test_help_lists_examples_and_download_flags(self) -> None:
+        text = vurl.build_parser(prog="vurl").format_help()
+        self.assertIn("examples:", text)
+        self.assertIn("vurl -d", text)
+        self.assertIn("-d, --download", text)
+        self.assertIn("vurl -o ~/Movies", text)
+        self.assertIn("--output-dir", text)
+        self.assertIn("{platform}-{id}.mp4", text)
+        self.assertIn("-o takes a directory", text)
+
+
+class VersionTests(unittest.TestCase):
+    def test_version_flag(self) -> None:
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf), self.assertRaises(SystemExit) as ctx:
+            vurl.build_parser(prog="vurl").parse_args(["--version"])
+        self.assertEqual(ctx.exception.code, 0)
+        self.assertEqual(buf.getvalue().strip(), f"vurl {vurl.__version__}")
+        self.assertEqual(vurl.__version__, "1.0.0")
+
+
+class ParseArgsTests(unittest.TestCase):
+    def test_download_flag(self) -> None:
+        args = vurl.parse_args(["--download", "https://x.com/i/status/1"])
+        self.assertTrue(args.download)
+        self.assertIsNone(args.output_dir)
+
+    def test_download_short_flag(self) -> None:
+        args = vurl.parse_args(["-d", "https://x.com/i/status/1"])
+        self.assertTrue(args.download)
+
+    def test_output_dir_short_flag(self) -> None:
+        args = vurl.parse_args(["-o", "/tmp/videos", "https://x.com/i/status/1"])
+        self.assertEqual(args.output_dir, "/tmp/videos")
+
+    def test_output_dir_long_flag(self) -> None:
+        args = vurl.parse_args(["--output-dir", "~/Movies", "https://x.com/i/status/1"])
+        self.assertEqual(args.output_dir, "~/Movies")
+
+
+class OutputDirTests(unittest.TestCase):
+    def test_default_is_cwd_when_downloading(self) -> None:
+        args = vurl.parse_args(["--download", "https://x.com/i/status/1"])
+        self.assertEqual(vurl.resolve_output_dir(args), Path("."))
+
+    def test_output_dir_implies_download(self) -> None:
+        args = vurl.parse_args(["-o", "/tmp/videos", "https://x.com/i/status/1"])
+        self.assertEqual(vurl.resolve_output_dir(args), Path("/tmp/videos"))
+
+    def test_no_download_returns_none(self) -> None:
+        args = vurl.parse_args(["https://x.com/i/status/1"])
+        self.assertIsNone(vurl.resolve_output_dir(args))
+
+    def test_expands_user(self) -> None:
+        args = vurl.parse_args(["--output-dir", "~/Movies", "https://x.com/i/status/1"])
+        self.assertEqual(vurl.resolve_output_dir(args), Path.home() / "Movies")
+
+
+class LocalServer:
+    def __init__(self, body: bytes, content_type: str = "video/mp4") -> None:
+        self.body = body
+        self.content_type = content_type
+        self.requests: list[str] = []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                outer.requests.append(self.path)
+                self.send_response(200)
+                self.send_header("Content-Type", outer.content_type)
+                self.send_header("Content-Length", str(len(outer.body)))
+                self.end_headers()
+                self.wfile.write(outer.body)
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+
+    @property
+    def url(self) -> str:
+        host, port = self.server.server_address[:2]
+        return f"http://{host}:{port}/video.mp4"
+
+    def close(self) -> None:
+        self.server.shutdown()
+        self.server.server_close()
+
+
+class DownloadHttpTests(unittest.TestCase):
+    def test_writes_body_to_dest(self) -> None:
+        server = LocalServer(b"fake-mp4-bytes")
+        self.addCleanup(server.close)
+        dest = Path(self.id().replace(".", "_") + ".mp4")
+        dest = ROOT / dest.name
+        self.addCleanup(lambda: dest.unlink(missing_ok=True))
+        dest.unlink(missing_ok=True)
+        vurl.download_http(server.url, dest)
+        self.assertEqual(dest.read_bytes(), b"fake-mp4-bytes")
+        self.assertFalse(Path(str(dest) + ".part").exists())
+
+
+class DownloadAllTests(unittest.TestCase):
+    def test_picks_highest_mp4_variant(self) -> None:
+        info = {
+            "platform": "x",
+            "id": "42",
+            "videos": [
+                {
+                    "url": "http://cdn/720.mp4",
+                    "width": 1280,
+                    "height": 720,
+                    "variants": [
+                        {"url": "http://cdn/480.mp4", "width": 854, "height": 480, "bitrate": 1000, "container": "mp4"},
+                        {"url": "http://cdn/1080.mp4", "width": 1920, "height": 1080, "bitrate": 4000, "container": "mp4"},
+                        {"url": "http://cdn/720.mp4", "width": 1280, "height": 720, "bitrate": 2000, "container": "mp4"},
+                        {"url": "http://cdn/master.m3u8", "width": 1920, "height": 1080, "container": "m3u8"},
+                    ],
+                }
+            ],
+        }
+        calls: list[tuple[str, Path, str | None]] = []
+
+        def fake_download_one(url: str, dest: Path, *, container: str | None, **_kw: object) -> None:
+            dest.write_bytes(b"ok")
+            calls.append((url, dest, container))
+
+        with mock.patch.object(vurl, "download_one", side_effect=fake_download_one):
+            saved = vurl.download_all(info, ROOT)
+        self.addCleanup(lambda: (ROOT / "x-42.mp4").unlink(missing_ok=True))
+        self.assertEqual([c[0] for c in calls], ["http://cdn/1080.mp4"])
+        self.assertEqual(saved, [ROOT / "x-42.mp4"])
+        self.assertEqual(calls[0][2], "mp4")
+
+    def test_higher_hls_beats_lower_mp4(self) -> None:
+        info = {
+            "platform": "x",
+            "id": "43",
+            "videos": [
+                {
+                    "url": "http://cdn/720.mp4",
+                    "variants": [
+                        {"url": "http://cdn/720.mp4", "height": 720, "bitrate": 2000, "container": "mp4"},
+                        {"url": "http://cdn/1080.m3u8", "height": 1080, "container": "m3u8"},
+                    ],
+                }
+            ],
+        }
+        calls: list[tuple[str, Path, str | None]] = []
+
+        def fake_download_one(url: str, dest: Path, *, container: str | None, **_kw: object) -> None:
+            dest.write_bytes(b"ok")
+            calls.append((url, dest, container))
+
+        with mock.patch.object(vurl, "download_one", side_effect=fake_download_one):
+            vurl.download_all(info, ROOT)
+        self.addCleanup(lambda: (ROOT / "x-43.mp4").unlink(missing_ok=True))
+        self.assertEqual(calls[0][0], "http://cdn/1080.m3u8")
+        self.assertEqual(calls[0][2], "m3u8")
+
+
+class PhotoTests(unittest.TestCase):
+    def test_fx_photos_use_orig(self) -> None:
+        payload = {
+            "tweet": {
+                "id": "5",
+                "media": {
+                    "all": [
+                        {"type": "photo", "id": "p1", "url": "https://pbs.twimg.com/media/A.jpg?name=small", "width": 10, "height": 20},
+                        {"type": "photo", "id": "p2", "url": "https://pbs.twimg.com/media/B.png", "width": 30, "height": 40},
+                    ]
+                },
+            }
+        }
+        info = vurl.normalize_fx(payload)
+        self.assertEqual(info["videos"], [])
+        self.assertEqual(
+            [p["url"] for p in info["photos"]],
+            ["https://pbs.twimg.com/media/A.jpg?name=orig", "https://pbs.twimg.com/media/B.png?name=orig"],
+        )
+        self.assertEqual((info["photos"][0]["width"], info["photos"][0]["height"]), (10, 20))
+
+    def test_vx_photos(self) -> None:
+        payload = {
+            "tweetID": "6",
+            "media_extended": [
+                {"type": "image", "id_str": "p1", "url": "https://pbs.twimg.com/media/C.jpg", "size": {"width": 1, "height": 2}}
+            ],
+        }
+        info = vurl.normalize_vx(payload)
+        self.assertEqual(info["photos"][0]["url"], "https://pbs.twimg.com/media/C.jpg?name=orig")
+        self.assertEqual(info["photos"][0]["height"], 2)
+
+    def test_photo_ext(self) -> None:
+        self.assertEqual(vurl.photo_ext("https://pbs.twimg.com/media/A.png?name=orig"), "png")
+        self.assertEqual(vurl.photo_ext("https://pbs.twimg.com/media/A?format=webp&name=orig"), "webp")
+        self.assertEqual(vurl.photo_ext("https://example.com/a"), "jpg")
+
+    def test_download_all_numbers_videos_then_photos(self) -> None:
+        info = {
+            "platform": "x",
+            "id": "77",
+            "videos": [{"url": "http://cdn/v.mp4", "variants": [{"url": "http://cdn/v.mp4", "height": 720, "container": "mp4"}]}],
+            "photos": [
+                {"url": "https://pbs.twimg.com/media/A.jpg?name=orig"},
+                {"url": "https://pbs.twimg.com/media/B.png?name=orig"},
+            ],
+        }
+        calls: list[tuple[str, str]] = []
+
+        def fake_download_one(url: str, dest: Path, *, container: str | None, **_kw: object) -> None:
+            calls.append((url, dest.name))
+
+        with mock.patch.object(vurl, "download_one", side_effect=fake_download_one):
+            saved = vurl.download_all(info, ROOT)
+        self.assertEqual([c[1] for c in calls], ["x-77-1.mp4", "x-77-2.jpg", "x-77-3.png"])
+        self.assertEqual(len(saved), 3)
+
+    def test_photo_only_single_has_no_index(self) -> None:
+        info = {"platform": "x", "id": "78", "videos": [], "photos": [{"url": "https://pbs.twimg.com/media/A.jpg?name=orig"}]}
+        names: list[str] = []
+        with mock.patch.object(vurl, "download_one", side_effect=lambda url, dest, **_kw: names.append(dest.name)):
+            vurl.download_all(info, ROOT)
+        self.assertEqual(names, ["x-78.jpg"])
+
+
+class ProgressTests(unittest.TestCase):
+    def render(self, fn) -> str:
+        buf = io.StringIO()
+        progress = vurl.Progress(buf, enabled=True)
+        progress.color = False
+        with mock.patch.object(vurl.shutil, "get_terminal_size", return_value=os.terminal_size((100, 24))):
+            fn(progress)
+        return buf.getvalue()
+
+    def test_disabled_writes_nothing(self) -> None:
+        buf = io.StringIO()
+        progress = vurl.Progress(buf)
+        progress.header("x.com/a", "1 photo", ["a.jpg"])
+        progress.start("a.jpg")
+        progress.update(10, 20, force=True)
+        progress.done("1×1", 20)
+        progress.summary(1, 20, 0.5, ROOT)
+        self.assertEqual(buf.getvalue(), "")
+
+    def test_full_flow(self) -> None:
+        def flow(p) -> None:
+            p.header("x.com/kimo", "4 photos", ["x-1-1.jpg", "x-1-2.jpg"])
+            p.start("x-1-1.jpg")
+            p.update(512, 1024, force=True)
+            p.done("1320×2196", 178579)
+            p.summary(1, 178579, 1.23, Path.home() / "Downloads")
+
+        out = self.render(flow)
+        self.assertIn("vurl  x.com/kimo · 4 photos", out)
+        self.assertIn(" 50%", out)
+        self.assertIn("━", out)
+        self.assertIn("\r\x1b[2K  ✓ x-1-1.jpg   1320×2196   174.4 KB\n", out)
+        self.assertIn("Saved 1 file · 174.4 KB · 1.2s → ~/Downloads", out)
+        self.assertNotIn("\x1b[3", out)
+
+    def test_lines_fit_terminal(self) -> None:
+        def flow(p) -> None:
+            p.header("x.com/a", "1 video", ["v" * 200 + ".mp4"])
+            p.start("v" * 200 + ".mp4")
+            p.update(10_000_000, 20_000_000, force=True)
+
+        out = self.render(flow)
+        live = out.split("\r\x1b[2K")[-1]
+        self.assertLessEqual(len(live), 99)
+        self.assertIn("…", live)
+
+    def test_labels(self) -> None:
+        self.assertEqual(vurl.count_label(1, 4), "1 video · 4 photos")
+        self.assertEqual(vurl.count_label(0, 1), "1 photo")
+        self.assertEqual(vurl.media_label({"platform": "x", "author": {"screen_name": "kimo"}}), "x.com/kimo")
+
+
+class MainDownloadTests(unittest.TestCase):
+    def test_download_prints_saved_path(self) -> None:
+        info = {
+            "platform": "x",
+            "id": "99",
+            "source": "test",
+            "videos": [
+                {
+                    "url": "http://cdn/best.mp4",
+                    "width": 1920,
+                    "height": 1080,
+                    "variants": [
+                        {"url": "http://cdn/best.mp4", "width": 1920, "height": 1080, "container": "mp4"},
+                    ],
+                }
+            ],
+        }
+
+        def fake_download_one(url: str, dest: Path, *, container: str | None, **_kw: object) -> None:
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"ok")
+
+        buf = io.StringIO()
+        with mock.patch.object(vurl, "fetch", return_value=info), mock.patch.object(
+            vurl, "download_one", side_effect=fake_download_one
+        ), mock.patch("sys.stdout", buf):
+            vurl.main(["--download", "-o", str(ROOT), "https://x.com/i/status/99"])
+        path = ROOT / "x-99.mp4"
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        self.assertIn(str(path), buf.getvalue())
+        self.assertTrue(path.exists())
+
+    def test_json_download_includes_files(self) -> None:
+        info = {
+            "platform": "tiktok",
+            "id": "7",
+            "source": "test",
+            "videos": [
+                {
+                    "url": "http://cdn/a.mp4",
+                    "variants": [{"url": "http://cdn/a.mp4", "container": "mp4", "height": 1080}],
+                }
+            ],
+        }
+
+        def fake_download_one(url: str, dest: Path, *, container: str | None, **_kw: object) -> None:
+            dest.write_bytes(b"ok")
+
+        buf = io.StringIO()
+        with mock.patch.object(vurl, "fetch", return_value=info), mock.patch.object(
+            vurl, "download_one", side_effect=fake_download_one
+        ), mock.patch("sys.stdout", buf):
+            vurl.main(["--json", "--download", "-o", str(ROOT), "https://tiktok.com/@a/video/7"])
+        path = ROOT / "tiktok-7.mp4"
+        self.addCleanup(lambda: path.unlink(missing_ok=True))
+        payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["files"], [str(path)])
+
+
+if __name__ == "__main__":
+    unittest.main()
