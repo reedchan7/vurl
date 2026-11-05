@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import tempfile
 import threading
 import unittest
 from pathlib import Path
@@ -53,7 +54,6 @@ class VersionTests(unittest.TestCase):
             vurl.build_parser(prog="vurl").parse_args(["--version"])
         self.assertEqual(ctx.exception.code, 0)
         self.assertEqual(buf.getvalue().strip(), f"vurl {vurl.__version__}")
-        self.assertEqual(vurl.__version__, "1.0.0")
 
 
 class ParseArgsTests(unittest.TestCase):
@@ -313,6 +313,150 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(vurl.count_label(1, 4), "1 video · 4 photos")
         self.assertEqual(vurl.count_label(0, 1), "1 photo")
         self.assertEqual(vurl.media_label({"platform": "x", "author": {"screen_name": "kimo"}}), "x.com/kimo")
+
+
+class DetectTests(unittest.TestCase):
+    def test_instagram_urls(self) -> None:
+        for url in (
+            "https://www.instagram.com/p/DKuSDC8RWBt/",
+            "https://www.instagram.com/reel/DKuSDC8RWBt/?igsh=x",
+            "https://www.instagram.com/drone.globe/p/DKuSDC8RWBt/",
+            "instagram.com/reels/DKuSDC8RWBt",
+        ):
+            self.assertEqual(vurl.detect(url)[:2], ("instagram", "DKuSDC8RWBt"), url)
+
+    def test_tiktok_photo_url(self) -> None:
+        platform, ident, page = vurl.detect("https://www.tiktok.com/@tombaenre/photo/7615996667925433632")
+        self.assertEqual((platform, ident), ("tiktok", "7615996667925433632"))
+        self.assertIn("/photo/", page)
+
+    def test_other_sites_are_generic(self) -> None:
+        self.assertEqual(vurl.detect("https://www.youtube.com/watch?v=kcfs1-ryKWE")[0], "generic")
+
+    def test_instagram_media_id(self) -> None:
+        self.assertEqual(vurl.instagram_media_id("DfTcDfVTmWH"), 4022682277276181895)
+
+
+class InstagramTests(unittest.TestCase):
+    def test_carousel_with_video_and_photo(self) -> None:
+        post = {
+            "user": {"username": "beautifuldestinations", "full_name": "BD"},
+            "carousel_media": [
+                {
+                    "pk": "1",
+                    "video_duration": 5.5,
+                    "original_width": 720,
+                    "original_height": 960,
+                    "video_versions": [
+                        {"url": "https://cdn/v720.mp4", "width": 720, "height": 960},
+                        {"url": "https://cdn/v720.mp4", "width": 720, "height": 960},
+                        {"url": "https://cdn/v480.mp4", "width": 480, "height": 640},
+                    ],
+                    "image_versions2": {"candidates": [{"url": "https://cdn/cover.jpg", "width": 720, "height": 960}]},
+                },
+                {
+                    "pk": "2",
+                    "image_versions2": {
+                        "candidates": [
+                            {"url": "https://cdn/small.jpg", "width": 360, "height": 480},
+                            {"url": "https://cdn/big.jpg", "width": 1080, "height": 1440},
+                        ]
+                    },
+                },
+            ],
+        }
+        info = vurl.normalize_instagram(post, "DeuXZADDmxm", "https://www.instagram.com/p/DeuXZADDmxm/")
+        self.assertEqual(info["platform"], "instagram")
+        self.assertEqual(info["author"]["screen_name"], "beautifuldestinations")
+        self.assertEqual(len(info["videos"]), 1)
+        self.assertEqual(info["videos"][0]["url"], "https://cdn/v720.mp4")
+        self.assertEqual(len(info["videos"][0]["variants"]), 2)
+        self.assertEqual([(p["url"], p["width"]) for p in info["photos"]], [("https://cdn/big.jpg", 1080)])
+
+
+class TikTokPhotoTests(unittest.TestCase):
+    def test_tikwm_images_become_photos(self) -> None:
+        payload = {
+            "code": 0,
+            "data": {
+                "id": "761",
+                "images": ["https://p16/a.jpeg", "https://p16/b.jpeg"],
+                "play": "https://music/x.mp3",
+                "author": {"nickname": "Tom", "unique_id": "tombaenre"},
+            },
+        }
+        with mock.patch.object(vurl, "http_json", return_value=payload):
+            info = vurl.fetch_tiktok_tikwm("https://www.tiktok.com/@tombaenre/photo/761", "761")
+        self.assertEqual(info["videos"], [])
+        self.assertEqual([p["url"] for p in info["photos"]], ["https://p16/a.jpeg", "https://p16/b.jpeg"])
+        self.assertEqual(info["author"]["screen_name"], "tombaenre")
+
+
+class YtdlpTests(unittest.TestCase):
+    ENTRY = {
+        "id": "kcfs1-ryKWE",
+        "extractor": "youtube",
+        "webpage_url": "https://www.youtube.com/watch?v=kcfs1-ryKWE",
+        "duration": 67,
+        "format_id": "401+140",
+        "width": 3840,
+        "height": 2160,
+        "formats": [
+            {"format_id": "140", "url": "https://gv/a", "ext": "m4a", "vcodec": "none", "acodec": "mp4a.40.2"},
+            {"format_id": "18", "url": "https://gv/18", "ext": "mp4", "vcodec": "avc1", "acodec": "mp4a.40.2", "width": 640, "height": 360, "tbr": 461},
+            {"format_id": "401", "url": "https://gv/401", "ext": "mp4", "vcodec": "av01", "acodec": "none", "width": 3840, "height": 2160, "tbr": 12990},
+        ],
+        "requested_formats": [
+            {"format_id": "401", "url": "https://gv/401", "vcodec": "av01", "acodec": "none", "width": 3840, "height": 2160, "filesize": 100},
+            {"format_id": "140", "url": "https://gv/a", "vcodec": "none", "acodec": "mp4a.40.2", "filesize_approx": 5},
+        ],
+    }
+
+    def test_merged_formats(self) -> None:
+        info = vurl.normalize_ytdlp([self.ENTRY], platform="generic", item_id="", page_url="https://youtu.be/x")
+        self.assertEqual((info["platform"], info["id"]), ("youtube", "kcfs1-ryKWE"))
+        video = info["videos"][0]
+        self.assertEqual(video["url"], "https://gv/401")
+        self.assertEqual(video["audio_url"], "https://gv/a")
+        self.assertEqual(video["_ytdlp"], {"url": "https://www.youtube.com/watch?v=kcfs1-ryKWE", "format": "401+140", "index": None, "size": 105})
+        flags = {v["url"]: v["video_only"] for v in video["variants"]}
+        self.assertEqual(flags, {"https://gv/18": False, "https://gv/401": True})
+
+    def test_json_hides_internal_keys(self) -> None:
+        info = vurl.normalize_ytdlp([self.ENTRY], platform="generic", item_id="", page_url="https://youtu.be/x")
+        self.assertNotIn("_ytdlp", vurl.json_out(info, False)["videos"][0])
+
+    def test_height_from_url(self) -> None:
+        entry = {"id": "1", "extractor": "linkedin", "format_id": "1", "url": "https://dms/mp4-720p-30fp-crf28/0/1", "formats": [{"format_id": "1", "url": "https://dms/mp4-720p-30fp-crf28/0/1", "ext": "mp4"}]}
+        video = vurl.normalize_ytdlp_entry(entry)
+        self.assertEqual(video["height"], 720)
+        self.assertEqual(vurl.fmt_res(None, 720), "720p")
+
+    def test_progress_line(self) -> None:
+        self.assertEqual(vurl.parse_ytdlp_progress("vurl 1024 2048 NA 401\n"), (1024, 2048, "401"))
+        self.assertEqual(vurl.parse_ytdlp_progress("vurl 10 NA 300.5 140"), (10, 300, "140"))
+        self.assertIsNone(vurl.parse_ytdlp_progress("[download] 10%"))
+
+    def test_partial_files(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            stem = Path(tmp) / "youtube-x"
+            for name in ("youtube-x.f401.mp4", "youtube-x.f140.m4a.part", "youtube-x.temp.mp4", "youtube-x.mp4"):
+                (Path(tmp) / name).write_bytes(b"")
+            self.assertEqual(sorted(p.name for p in vurl.ytdlp_files(stem, partial=False)), ["youtube-x.mp4"])
+            self.assertEqual(len(vurl.ytdlp_files(stem, partial=True)), 3)
+
+    def test_download_all_routes_to_ytdlp(self) -> None:
+        info = vurl.normalize_ytdlp([self.ENTRY], platform="generic", item_id="", page_url="https://youtu.be/x")
+        seen = []
+
+        def fake(url: str, dest: Path, **kw: object) -> Path:
+            seen.append(kw.get("source"))
+            return dest
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(vurl, "download_one", side_effect=fake):
+            saved = vurl.download_all(info, Path(tmp))
+        self.assertEqual(saved[0].name, "youtube-kcfs1-ryKWE.mp4")
+        self.assertEqual(seen[0]["format"], "401+140")
 
 
 class MainDownloadTests(unittest.TestCase):

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import html as htmlmod
 import http.cookiejar
+import glob
 import json
 import os
 import re
@@ -22,7 +23,7 @@ from pathlib import Path
 from shutil import which
 from typing import Any
 
-__version__ = "1.0.0"
+__version__ = "1.1.0"
 
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -36,7 +37,7 @@ STATUS_RE = re.compile(
 BARE_ID_RE = re.compile(r"^\d{5,}$")
 TIKTOK_VIDEO_RE = re.compile(
     r"(?:https?://)?(?:(?:www|m)\.)?tiktok\.com/"
-    r"(?:@[^/\s]+/video/|v/|embed(?:/v2)?/)(\d+)",
+    r"(?:@[^/\s]+/(?:video|photo)/|v/|embed(?:/v2)?/)(\d+)",
     re.I,
 )
 TIKTOK_SHORT_RE = re.compile(
@@ -44,14 +45,25 @@ TIKTOK_SHORT_RE = re.compile(
     r"[^\s/?]+",
     re.I,
 )
+INSTAGRAM_RE = re.compile(
+    r"(?:https?://)?(?:www\.)?instagram\.com/(?:[^/\s?#]+/)?(?:p|reels?|tv)/([A-Za-z0-9_-]+)",
+    re.I,
+)
 RES_RE = re.compile(r"/(\d{2,5})x(\d{2,5})/")
+HEIGHT_RE = re.compile(r"[-_/](\d{3,4})p(?=[-_/.]|$)")
+YTDLP_FORMAT = "bv*+ba/b"
+YTDLP_SORT = "res,ext:mp4:m4a"
+IG_APP_ID = "936619743392459"
+IG_UA = "Instagram 361.0.0.46.88 Android (34/14; 480dpi; 1080x2400; Google/google; Pixel 8; shiba; shiba; en_US; 674675155)"
+IG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 VIDEO_TYPES = {"video", "gif", "animated_gif"}
 PHOTO_TYPES = {"photo", "image"}
-PHOTO_EXTS = {"jpg", "jpeg", "png", "webp", "gif"}
+PHOTO_EXTS = {"jpg", "jpeg", "png", "webp", "gif", "heic", "avif"}
 TIMEOUT = 20
 CHUNK = 64 * 1024
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 VERBOSE = False
+COOKIES_BROWSER: str | None = None
 OPENER = urllib.request.build_opener(
     urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar())
 )
@@ -182,7 +194,17 @@ def fmt_bitrate(bps: int | None) -> str:
 def fmt_res(width: int | None, height: int | None) -> str:
     if width and height:
         return f"{width}x{height}"
+    if height:
+        return f"{height}p"
     return "-"
+
+
+def height_from_text(*texts: str | None) -> int | None:
+    for text in texts:
+        match = HEIGHT_RE.search(text or "")
+        if match:
+            return int(match.group(1))
+    return None
 
 
 def is_video(item: dict[str, Any]) -> bool:
@@ -436,40 +458,58 @@ def parse_ytdlp_stdout(stdout: str) -> list[dict[str, Any]]:
         return entries
 
 
+def ytdlp_size(fmt: dict[str, Any]) -> int | None:
+    size = fmt.get("filesize") or fmt.get("filesize_approx")
+    return int(size) if size else None
+
+
 def normalize_ytdlp_entry(payload: dict[str, Any]) -> dict[str, Any]:
     variants = []
     for item in payload.get("formats") or []:
         url = item.get("url")
         if not url or item.get("vcodec") == "none":
             continue
-        container = guess_container(
-            url,
-            ext=item.get("ext"),
-            protocol=item.get("protocol"),
-            fmt_id=str(item.get("format_id") or ""),
-        )
+        fmt_id = str(item.get("format_id") or "")
+        container = guess_container(url, ext=item.get("ext"), protocol=item.get("protocol"), fmt_id=fmt_id)
         if container not in {"mp4", "m3u8"}:
             continue
         variants.append(
             {
                 "url": url,
                 "width": item.get("width"),
-                "height": item.get("height"),
+                "height": item.get("height") or height_from_text(url, fmt_id),
                 "bitrate": int(item["tbr"] * 1000) if item.get("tbr") else item.get("vbr"),
                 "container": container,
                 "codec": item.get("vcodec"),
                 "content_type": None,
+                "video_only": item.get("acodec") == "none",
             }
         )
-    return video_entry(
+    requested = payload.get("requested_formats") or []
+    video_fmt = next((f for f in requested if f.get("vcodec") != "none"), None)
+    audio_fmt = next((f for f in requested if f.get("vcodec") == "none"), None)
+    headline = video_fmt or payload
+    entry = video_entry(
         media_id=payload.get("id"),
         duration=payload.get("duration"),
-        width=payload.get("width"),
-        height=payload.get("height"),
+        width=headline.get("width") or payload.get("width"),
+        height=headline.get("height") or payload.get("height") or height_from_text(headline.get("url")),
         thumbnail_url=payload.get("thumbnail"),
         variants=variants,
         fallback_url=payload.get("url"),
     )
+    if headline.get("url"):
+        entry["url"] = headline["url"]
+    if audio_fmt and audio_fmt.get("url"):
+        entry["audio_url"] = audio_fmt["url"]
+    sizes = [ytdlp_size(f) for f in requested] if requested else [ytdlp_size(payload)]
+    entry["_ytdlp"] = {
+        "url": payload.get("webpage_url") or payload.get("original_url"),
+        "format": payload.get("format_id"),
+        "index": payload.get("playlist_index"),
+        "size": sum(sizes) if sizes and all(sizes) else None,
+    }
+    return entry
 
 
 def normalize_ytdlp(
@@ -483,6 +523,8 @@ def normalize_ytdlp(
     videos = [normalize_ytdlp_entry(e) for e in entries]
     videos = [v for v in videos if v.get("url") or v.get("variants")]
     first = entries[0] if entries else {}
+    if platform == "generic":
+        platform = str(first.get("extractor") or "generic").split(":")[0].lower()
     return result(
         platform=platform,
         item_id=item_id or str(first.get("id") or ""),
@@ -496,22 +538,39 @@ def normalize_ytdlp(
     )
 
 
+def cookie_args() -> list[str]:
+    return ["--cookies-from-browser", COOKIES_BROWSER] if COOKIES_BROWSER else []
+
+
+def ytdlp_format() -> str:
+    return YTDLP_FORMAT if which("ffmpeg") else "b"
+
+
+def ytdlp_error(stderr: str) -> str:
+    lines = [ln.strip() for ln in stderr.strip().splitlines() if ln.strip()]
+    errors = [ln for ln in lines if ln.startswith("ERROR")] or lines
+    message = errors[-1] if errors else "failed"
+    message = re.sub(r"^ERROR:\s*", "", message)
+    if not COOKIES_BROWSER and re.search(r"login|cookies|sign in|private", message, re.I):
+        message += " (try --cookies-from-browser)"
+    elif re.search(r"HTTP Error 403", message):
+        message += " (try updating yt-dlp)"
+    return message
+
+
 def fetch_ytdlp(page_url: str, *, platform: str, item_id: str) -> dict[str, Any]:
     ytdlp = which("yt-dlp")
     if not ytdlp:
-        raise RuntimeError("yt-dlp: not installed")
+        raise RuntimeError("not installed (https://github.com/yt-dlp/yt-dlp)")
     log(f"try  yt-dlp  {page_url}")
-    result_proc = subprocess.run(
-        [ytdlp, "--dump-json", "--no-download", "--no-warnings", page_url],
-        check=True,
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
-    entries = parse_ytdlp_stdout(result_proc.stdout)
+    cmd = [ytdlp, "--dump-json", "--no-download", "--no-warnings", "-f", ytdlp_format(), "-S", YTDLP_SORT, *cookie_args(), page_url]
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    if proc.returncode:
+        raise RuntimeError(ytdlp_error(proc.stderr))
+    entries = parse_ytdlp_stdout(proc.stdout)
     info = normalize_ytdlp(entries, platform=platform, item_id=item_id, page_url=page_url)
     if not info["videos"]:
-        raise RuntimeError("yt-dlp returned no videos")
+        raise RuntimeError("no videos returned")
     return info
 
 
@@ -679,6 +738,18 @@ def fetch_tiktok_tikwm(page_url: str, video_id: str) -> dict[str, Any]:
     if payload.get("code") not in (None, 0):
         raise RuntimeError(payload.get("msg") or json.dumps(payload, ensure_ascii=False)[:200])
     data = payload.get("data") or {}
+    author = data.get("author") or {}
+    images = [u for u in (data.get("images") or []) if u]
+    if images:
+        return result(
+            platform="tiktok",
+            item_id=str(data.get("id") or video_id),
+            page_url=page_url,
+            source="tikwm",
+            author={"name": author.get("nickname"), "screen_name": author.get("unique_id")},
+            videos=[],
+            photos=[photo_entry(media_id=f"{video_id}-{i}", width=None, height=None, url=u) for i, u in enumerate(images, 1)],
+        )
     variants = []
     for key, label in (("hdplay", "hd"), ("play", "nwm"), ("wmplay", "wm")):
         url = data.get(key)
@@ -698,7 +769,6 @@ def fetch_tiktok_tikwm(page_url: str, video_id: str) -> dict[str, Any]:
         )
     if not variants:
         raise RuntimeError("tikwm: no video URL returned")
-    author = data.get("author") or {}
     duration = data.get("duration")
     return result(
         platform="tiktok",
@@ -782,17 +852,19 @@ def fetch_tiktok(page_url: str, video_id: str) -> dict[str, Any]:
         errors.append(f"oembed: {exc}")
         log(f"fail  oembed  {exc}")
 
-    extractors = (
+    extractors = [
         ("ssstik", lambda: fetch_tiktok_ssstik(page_url, video_id)),
         ("tikwm", lambda: fetch_tiktok_tikwm(page_url, video_id)),
         ("embed", lambda: fetch_tiktok_embed(video_id, page_url)),
         ("yt-dlp", lambda: fetch_ytdlp(page_url, platform="tiktok", item_id=video_id)),
-    )
+    ]
+    if "/photo/" in page_url:
+        extractors = [extractors[1]]
     for name, fn in extractors:
         try:
             info = apply_meta(fn(), meta)
-            if info.get("videos") and any(v.get("url") for v in info["videos"]):
-                log(f"hit  {name}  videos {len(info['videos'])}")
+            if any(v.get("url") for v in info.get("videos") or []) or info.get("photos"):
+                log(f"hit  {name}  videos {len(info['videos'])}  photos {len(info['photos'])}")
                 return info
             raise RuntimeError("no downloadable URL")
         except Exception as exc:
@@ -801,8 +873,142 @@ def fetch_tiktok(page_url: str, video_id: str) -> dict[str, Any]:
     die("Extraction failed:\n  " + "\n  ".join(errors))
 
 
+def instagram_media_id(shortcode: str) -> int:
+    media_id = 0
+    for char in shortcode:
+        media_id = media_id * 64 + IG_ALPHABET.index(char)
+    return media_id
+
+
+def browser_cookies(browser: str, domain: str) -> http.cookiejar.CookieJar:
+    ytdlp = which("yt-dlp")
+    if not ytdlp:
+        raise RuntimeError("yt-dlp is required to read browser cookies")
+    jar = http.cookiejar.CookieJar()
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "cookies.txt")
+        log(f"cookies  {browser}")
+        subprocess.run([ytdlp, "--cookies-from-browser", browser, "--cookies", path], capture_output=True, timeout=120)
+        if not os.path.exists(path):
+            raise RuntimeError(f"cannot read cookies from {browser}")
+        source = http.cookiejar.MozillaCookieJar(path)
+        source.load(ignore_discard=True, ignore_expires=True)
+    for cookie in source:
+        if cookie.domain.lstrip(".").endswith(domain):
+            jar.set_cookie(cookie)
+    return jar
+
+
+def instagram_node(node: dict[str, Any]) -> tuple[str, dict[str, Any]]:
+    media_id = str(node.get("pk") or node.get("id") or "")
+    candidates = (node.get("image_versions2") or {}).get("candidates") or []
+    best = max(candidates, key=lambda c: (c.get("width") or 0) * (c.get("height") or 0), default={})
+    versions = node.get("video_versions") or []
+    if versions:
+        seen: set[str] = set()
+        variants = []
+        for version in versions:
+            url = version.get("url")
+            if not url or url in seen:
+                continue
+            seen.add(url)
+            variants.append(
+                {
+                    "url": url,
+                    "width": version.get("width"),
+                    "height": version.get("height"),
+                    "bitrate": None,
+                    "container": "mp4",
+                    "codec": None,
+                    "content_type": "video/mp4",
+                }
+            )
+        return "video", video_entry(
+            media_id=media_id,
+            duration=node.get("video_duration"),
+            width=node.get("original_width"),
+            height=node.get("original_height"),
+            thumbnail_url=best.get("url"),
+            variants=variants,
+            fallback_url=variants[0]["url"] if variants else None,
+        )
+    return "photo", photo_entry(media_id=media_id, width=best.get("width"), height=best.get("height"), url=best.get("url"))
+
+
+def normalize_instagram(post: dict[str, Any], shortcode: str, page_url: str) -> dict[str, Any]:
+    videos, photos = [], []
+    for node in post.get("carousel_media") or [post]:
+        kind, entry = instagram_node(node)
+        if kind == "video":
+            videos.append(entry)
+        elif entry.get("url"):
+            photos.append(entry)
+    user = post.get("user") or {}
+    return result(
+        platform="instagram",
+        item_id=shortcode,
+        page_url=page_url,
+        source="instagram",
+        author={"name": user.get("full_name"), "screen_name": user.get("username")},
+        videos=videos,
+        photos=photos,
+    )
+
+
+def fetch_instagram_api(shortcode: str, page_url: str) -> dict[str, Any]:
+    assert COOKIES_BROWSER
+    jar = browser_cookies(COOKIES_BROWSER, "instagram.com")
+    if not any(c.name == "sessionid" for c in jar):
+        raise RuntimeError(f"not logged in to Instagram in {COOKIES_BROWSER}")
+    csrf = next((c.value for c in jar if c.name == "csrftoken"), "")
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    url = f"https://www.instagram.com/api/v1/media/{instagram_media_id(shortcode)}/info/"
+    headers = {
+        "User-Agent": IG_UA,
+        "X-IG-App-ID": IG_APP_ID,
+        "X-CSRFToken": csrf,
+        "X-Requested-With": "XMLHttpRequest",
+        "Referer": "https://www.instagram.com/",
+    }
+    log(f"GET  {url}")
+    with opener.open(urllib.request.Request(url, headers=headers), timeout=TIMEOUT) as resp:
+        body = resp.read()
+    try:
+        items = json.loads(body).get("items") or []
+    except json.JSONDecodeError:
+        raise RuntimeError("login required (got an HTML page)") from None
+    if not items:
+        raise RuntimeError("post not found")
+    return normalize_instagram(items[0], shortcode, page_url)
+
+
+def fetch_instagram(shortcode: str, page_url: str) -> dict[str, Any]:
+    errors: list[str] = []
+    log(f"parse  instagram/{shortcode}")
+    if COOKIES_BROWSER:
+        try:
+            info = fetch_instagram_api(shortcode, page_url)
+            log(f"hit  instagram  videos {len(info['videos'])}  photos {len(info['photos'])}")
+            return info
+        except Exception as exc:
+            errors.append(f"instagram: {exc}")
+            log(f"fail  instagram  {exc}")
+    try:
+        info = fetch_ytdlp(page_url, platform="instagram", item_id=shortcode)
+        log(f"hit  yt-dlp  videos {len(info['videos'])}")
+        return info
+    except Exception as exc:
+        errors.append(f"yt-dlp: {exc}")
+        log(f"fail  yt-dlp  {exc}")
+    hint = "" if COOKIES_BROWSER else "\nInstagram requires login: add --cookies-from-browser chrome (or brave, firefox, safari, edge)"
+    die("Extraction failed:\n  " + "\n  ".join(errors) + hint)
+
+
 def detect(raw: str) -> tuple[str, str, str]:
     text = raw.strip()
+    match = INSTAGRAM_RE.search(text)
+    if match:
+        return "instagram", match.group(1), f"https://www.instagram.com/p/{match.group(1)}/"
     if TIKTOK_VIDEO_RE.search(text) or TIKTOK_SHORT_RE.search(text):
         video_id, page_url = parse_tiktok(text)
         return "tiktok", video_id, page_url
@@ -820,6 +1026,8 @@ def fetch(raw: str) -> dict[str, Any]:
         return fetch_tiktok(page_url, ident)
     if platform == "x":
         return fetch_x(ident)
+    if platform == "instagram":
+        return fetch_instagram(ident, page_url)
     try:
         info = fetch_ytdlp(page_url, platform="generic", item_id="")
         log(f"hit  yt-dlp  videos {len(info['videos'])}")
@@ -874,11 +1082,15 @@ def print_video(item: dict[str, Any], index: int | None, verbose: bool) -> None:
     duration = fmt_duration(item.get("duration"), exact=verbose)
     head = item.get("head") or {}
     size = fmt_bytes(head.get("bytes")) if head.get("bytes") is not None else None
+    if size is None and (item.get("_ytdlp") or {}).get("size"):
+        size = "~" + fmt_bytes(item["_ytdlp"]["size"])
     bits = [res, duration]
     if size:
         bits.append(size)
     if verbose and item.get("type") and item["type"] != "video":
         bits.append(item["type"])
+    if item.get("audio_url"):
+        bits.append("separate audio (merged by -d)")
     header = "  ".join(bit for bit in bits if bit != "-") or "Video"
     if index is not None:
         print(f"Video {index}  {header}")
@@ -889,6 +1101,8 @@ def print_video(item: dict[str, Any], index: int | None, verbose: bool) -> None:
         if verbose and head.get("status"):
             extra = f"  HTTP {head['status']}"
         print(f"{item['url']}{extra}")
+    if item.get("audio_url"):
+        print(f"Audio  {item['audio_url']}")
     if verbose and item.get("thumbnail_url"):
         print(f"Cover  {item['thumbnail_url']}")
 
@@ -906,6 +1120,8 @@ def print_video(item: dict[str, Any], index: int | None, verbose: bool) -> None:
         ]
         if size:
             cols.append(f"{size:<10}")
+        if variant.get("video_only"):
+            cols.append("video only")
         cols.append(variant["url"])
         print("  " + "  ".join(cols))
     for variant in extras:
@@ -953,13 +1169,17 @@ def print_human(info: dict[str, Any], verbose: bool) -> None:
         print_photo(item, i if len(photos) > 1 else None, verbose)
 
 
+def public(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [{k: v for k, v in item.items() if not k.startswith("_")} for item in items]
+
+
 def json_out(info: dict[str, Any], verbose: bool) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "platform": info.get("platform"),
         "id": info.get("id") or info.get("tweet_id"),
         "source": info.get("source"),
-        "videos": info.get("videos") or [],
-        "photos": info.get("photos") or [],
+        "videos": public(info.get("videos") or []),
+        "photos": public(info.get("photos") or []),
     }
     if info.get("tweet_id"):
         payload["tweet_id"] = info.get("tweet_id")
@@ -975,9 +1195,10 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
             "Extract direct video/photo URLs from a page, or download them\n"
-            "(videos at the highest resolution, photos at original size).\n"
-            "X/Twitter and TikTok use dedicated extractors; other sites fall back to yt-dlp.\n"
-            "Photos are supported on X/Twitter. HLS (m3u8) downloads require ffmpeg."
+            "(videos at the highest resolution with audio, photos at original size).\n"
+            "X/Twitter, TikTok and Instagram use dedicated extractors (videos and photos);\n"
+            "YouTube, Facebook, LinkedIn and 1000+ other sites go through yt-dlp.\n"
+            "Merging separate video/audio streams and HLS (m3u8) require ffmpeg."
         ),
         epilog=textwrap.dedent(
             """\
@@ -995,6 +1216,10 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
                   download the best quality into the current directory
               %(prog)s -d 'https://x.com/user/status/1234567890'
                   download every video and original photo in a tweet
+              %(prog)s -d 'https://www.youtube.com/watch?v=kcfs1-ryKWE'
+                  best video + best audio, merged into one mp4
+              %(prog)s -d --cookies-from-browser chrome 'https://www.instagram.com/p/...'
+                  sites that need login read cookies from your browser
               %(prog)s -o ~/Movies 'https://x.com/i/status/1234567890'
                   download into a directory (-o implies --download)
               %(prog)s --json -o /tmp/videos 'https://...'
@@ -1013,6 +1238,12 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "--output-dir",
         metavar="DIR",
         help="output directory (default: current directory; implies --download)",
+    )
+    parser.add_argument(
+        "--cookies-from-browser",
+        metavar="BROWSER",
+        help="use login cookies from chrome, brave, firefox, safari, edge, ... "
+        "(needed for Instagram; default: $VURL_COOKIES_FROM_BROWSER)",
     )
     return parser
 
@@ -1187,7 +1418,10 @@ def media_label(info: dict[str, Any]) -> str:
         return f"x.com/{screen}" if screen else f"x.com/i/status/{info.get('id')}"
     if platform == "tiktok":
         return f"tiktok.com/@{screen}" if screen else "tiktok.com"
-    return urllib.parse.urlparse(info.get("url") or "").netloc or str(platform or "-")
+    if platform == "instagram":
+        return f"instagram.com/{screen}" if screen else "instagram.com"
+    host = urllib.parse.urlparse(info.get("url") or "").netloc
+    return re.sub(r"^www\.", "", host) or str(platform or "-")
 
 
 def count_label(videos: int, photos: int) -> str:
@@ -1283,6 +1517,97 @@ def download_hls(url: str, dest: Path, progress: Progress | None = None, duratio
         raise
 
 
+def parse_ytdlp_progress(line: str) -> tuple[int, int | None, str] | None:
+    parts = line.split()
+    if len(parts) != 5 or parts[0] != "vurl":
+        return None
+
+    def num(text: str) -> int | None:
+        try:
+            return int(float(text))
+        except ValueError:
+            return None
+
+    done = num(parts[1]) or 0
+    total = num(parts[2]) or num(parts[3])
+    return done, total, parts[4]
+
+
+def ytdlp_files(stem: Path, *, partial: bool) -> list[Path]:
+    found = []
+    for path in stem.parent.glob(glob.escape(stem.name) + ".*"):
+        rest = path.name[len(stem.name):]
+        is_partial = bool(re.match(r"\.(?:f[\w-]+|temp)\.", rest)) or rest.endswith((".part", ".ytdl"))
+        if is_partial == partial:
+            found.append(path)
+    return found
+
+
+def download_ytdlp(source: dict[str, Any], dest: Path, progress: Progress | None = None) -> Path:
+    progress = progress or Progress(enabled=False)
+    ytdlp = which("yt-dlp")
+    if not ytdlp:
+        raise RuntimeError("yt-dlp is required for this site")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    stem = dest.with_suffix("")
+    template = str(stem).replace("%", "%%") + ".%(ext)s"
+    cmd = [
+        ytdlp,
+        "-q",
+        "--progress",
+        "--newline",
+        "--no-warnings",
+        "--progress-template",
+        "download:vurl %(progress.downloaded_bytes)s %(progress.total_bytes)s "
+        "%(progress.total_bytes_estimate)s %(info.format_id)s",
+        "-f",
+        source.get("format") or ytdlp_format(),
+        "-o",
+        template,
+        *cookie_args(),
+    ]
+    if which("ffmpeg"):
+        cmd += ["--merge-output-format", "mp4", "--remux-video", "mp4"]
+    cmd += ["-I", str(source["index"])] if source.get("index") else ["--no-playlist"]
+    cmd.append(source["url"])
+    log(" ".join(cmd))
+    grand = source.get("size")
+    proc = None
+    try:
+        with tempfile.TemporaryFile() as errf:
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errf, text=True)
+            assert proc.stdout is not None
+            offset, current, current_total = 0, None, 0
+            for line in proc.stdout:
+                parsed = parse_ytdlp_progress(line)
+                if not parsed:
+                    continue
+                done, total, fmt = parsed
+                if fmt != current:
+                    if current is not None:
+                        offset += current_total
+                    current = fmt
+                current_total = total or done
+                progress.update(offset + done, grand or (offset + total if total else None))
+            code = proc.wait()
+            if code:
+                errf.seek(0)
+                raise RuntimeError(ytdlp_error(errf.read().decode("utf-8", "replace")))
+    except BaseException:
+        if proc and proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        for leftover in ytdlp_files(stem, partial=True):
+            leftover.unlink(missing_ok=True)
+        raise
+    if dest.exists():
+        return dest
+    produced = ytdlp_files(stem, partial=False)
+    if not produced:
+        raise RuntimeError("yt-dlp finished but no file was written")
+    return max(produced, key=lambda f: f.stat().st_mtime)
+
+
 def download_one(
     url: str,
     dest: Path,
@@ -1290,13 +1615,17 @@ def download_one(
     container: str | None,
     progress: Progress | None = None,
     duration: float | None = None,
-) -> None:
+    source: dict[str, Any] | None = None,
+) -> Path:
     kind = container or guess_container(url)
     try:
+        if source and source.get("url"):
+            return download_ytdlp(source, dest, progress)
         if kind == "m3u8":
             download_hls(url, dest, progress, duration)
         else:
             download_http(url, dest, progress)
+        return dest
     except Exception as exc:
         if progress and progress.enabled:
             progress.fail(str(exc))
@@ -1347,9 +1676,14 @@ def download_all(info: dict[str, Any], output_dir: Path) -> list[Path]:
         jobs.append((item, variant, output_dir / output_filename(info, index=i, total=total, ext=photo_ext(item["url"]))))
 
     def res_label(item: dict[str, Any], variant: dict[str, Any]) -> str:
-        width = variant.get("width") or item.get("width")
-        height = variant.get("height") or item.get("height")
-        return f"{width}×{height}" if width and height else ""
+        if item.get("_ytdlp"):
+            width, height = item.get("width"), item.get("height")
+        else:
+            width = variant.get("width") or item.get("width")
+            height = variant.get("height") or item.get("height")
+        if width and height:
+            return f"{width}×{height}"
+        return f"{height}p" if height else ""
 
     progress = Progress()
     progress.header(
@@ -1366,12 +1700,16 @@ def download_all(info: dict[str, Any], output_dir: Path) -> list[Path]:
         log(f"download  {url}  ->  {dest}")
         progress.start(dest.name)
         try:
-            download_one(
-                url,
-                dest,
-                container=variant.get("container") or guess_container(url),
-                progress=progress,
-                duration=item.get("duration"),
+            dest = (
+                download_one(
+                    url,
+                    dest,
+                    container=variant.get("container") or guess_container(url),
+                    progress=progress,
+                    duration=item.get("duration"),
+                    source=item.get("_ytdlp"),
+                )
+                or dest
             )
         except KeyboardInterrupt:
             progress.fail("cancelled")
@@ -1393,9 +1731,10 @@ def main(argv: list[str] | None = None) -> None:
 
 
 def _main(argv: list[str] | None = None) -> None:
-    global VERBOSE
+    global VERBOSE, COOKIES_BROWSER
     args = parse_args(argv)
     VERBOSE = args.verbose
+    COOKIES_BROWSER = args.cookies_from_browser or os.environ.get("VURL_COOKIES_FROM_BROWSER") or None
     output_dir = resolve_output_dir(args)
 
     info = fetch(args.url)
