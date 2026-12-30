@@ -20,7 +20,7 @@ Grab direct video and photo URLs from X, TikTok, Instagram, YouTube, Facebook, L
 
 ¹ Add `--cookies-from-browser chrome` (or `brave`, `firefox`, `safari`, `edge`) while logged in to Instagram in that browser, or set `VURL_COOKIES_FROM_BROWSER=chrome` once. Reading cookies uses yt-dlp.
 
-[yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org) are optional: X and TikTok work without them. Sites that serve video and audio separately (YouTube, Facebook) need ffmpeg to merge them. Keep yt-dlp current (`brew upgrade yt-dlp` or `yt-dlp -U`); outdated versions get `HTTP 403` from YouTube.
+[yt-dlp](https://github.com/yt-dlp/yt-dlp) and [ffmpeg](https://ffmpeg.org) are optional: X and TikTok work without them. Sites that serve video and audio separately (YouTube, Facebook) need ffmpeg to merge them. Animated GIFs (such as X/Twitter GIFs served as MP4) are automatically converted to `.gif` when ffmpeg is available; pass `--no-gif` to keep the original MP4. Keep yt-dlp current (`brew upgrade yt-dlp` or `yt-dlp -U`); outdated versions get `HTTP 403` from YouTube.
 
 ## Install
 
@@ -95,6 +95,7 @@ vurl -v URL                                               # extraction log and e
 | --- | --- |
 | `-d`, `--download` | Download into the current directory |
 | `-o`, `--output-dir DIR` | Download into `DIR` |
+| `--no-gif` | Keep animated GIFs (e.g. X/Twitter GIFs) as `.mp4` instead of converting to `.gif` |
 | `--cookies-from-browser BROWSER` | Use your browser's login cookies (required for Instagram) |
 | `--json` | JSON output (adds `files` when downloading) |
 | `-v`, `--verbose` | Extraction log and all variants |

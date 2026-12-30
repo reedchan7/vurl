@@ -57,6 +57,7 @@ IG_APP_ID = "936619743392459"
 IG_UA = "Instagram 361.0.0.46.88 Android (34/14; 480dpi; 1080x2400; Google/google; Pixel 8; shiba; shiba; en_US; 674675155)"
 IG_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
 VIDEO_TYPES = {"video", "gif", "animated_gif"}
+GIF_TYPES = {"gif", "animated_gif"}
 PHOTO_TYPES = {"photo", "image"}
 PHOTO_EXTS = {"jpg", "jpeg", "png", "webp", "gif", "heic", "avif"}
 TIMEOUT = 20
@@ -209,6 +210,19 @@ def height_from_text(*texts: str | None) -> int | None:
 
 def is_video(item: dict[str, Any]) -> bool:
     return (item.get("type") or "").lower() in VIDEO_TYPES
+
+
+def is_gif(item: dict[str, Any], url: str | None = None) -> bool:
+    if (item.get("type") or "").lower() in GIF_TYPES:
+        return True
+    candidate = url or item.get("url") or ""
+    return "/tweet_video/" in urllib.parse.urlparse(candidate).path.lower()
+
+
+def is_direct_gif_url(url: str | None) -> bool:
+    if not url:
+        return False
+    return urllib.parse.urlparse(url).path.lower().endswith(".gif")
 
 
 def guess_container(
@@ -1078,8 +1092,9 @@ def other_variants(item: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def print_video(item: dict[str, Any], index: int | None, verbose: bool) -> None:
+    gif = is_gif(item, item.get("url"))
     res = fmt_res(item.get("width"), item.get("height"))
-    duration = fmt_duration(item.get("duration"), exact=verbose)
+    duration = "-" if (gif and not item.get("duration")) else fmt_duration(item.get("duration"), exact=verbose)
     head = item.get("head") or {}
     size = fmt_bytes(head.get("bytes")) if head.get("bytes") is not None else None
     if size is None and (item.get("_ytdlp") or {}).get("size"):
@@ -1087,15 +1102,20 @@ def print_video(item: dict[str, Any], index: int | None, verbose: bool) -> None:
     bits = [res, duration]
     if size:
         bits.append(size)
-    if verbose and item.get("type") and item["type"] != "video":
+    if verbose and item.get("type") and item["type"] != "video" and not gif:
         bits.append(item["type"])
     if item.get("audio_url"):
         bits.append("separate audio (merged by -d)")
-    header = "  ".join(bit for bit in bits if bit != "-") or "Video"
-    if index is not None:
-        print(f"Video {index}  {header}")
+    if gif:
+        header = "  ".join(bit for bit in bits if bit != "-")
+        label = f"GIF {index}" if index is not None else "GIF"
+        print(f"{label}  {header}".rstrip())
     else:
-        print(header)
+        header = "  ".join(bit for bit in bits if bit != "-") or "Video"
+        if index is not None:
+            print(f"Video {index}  {header}")
+        else:
+            print(header)
     if item.get("url"):
         extra = ""
         if verbose and head.get("status"):
@@ -1198,7 +1218,7 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
             "(videos at the highest resolution with audio, photos at original size).\n"
             "X/Twitter, TikTok and Instagram use dedicated extractors (videos and photos);\n"
             "YouTube, Facebook, LinkedIn and 1000+ other sites go through yt-dlp.\n"
-            "Merging separate video/audio streams and HLS (m3u8) require ffmpeg."
+            "Merging separate video/audio streams, HLS (m3u8) and GIF conversion require ffmpeg."
         ),
         epilog=textwrap.dedent(
             """\
@@ -1238,6 +1258,11 @@ def build_parser(prog: str | None = None) -> argparse.ArgumentParser:
         "--output-dir",
         metavar="DIR",
         help="output directory (default: current directory; implies --download)",
+    )
+    parser.add_argument(
+        "--no-gif",
+        action="store_true",
+        help="keep animated GIFs (e.g. X/Twitter GIFs) as MP4 instead of converting to .gif",
     )
     parser.add_argument(
         "--cookies-from-browser",
@@ -1424,10 +1449,12 @@ def media_label(info: dict[str, Any]) -> str:
     return re.sub(r"^www\.", "", host) or str(platform or "-")
 
 
-def count_label(videos: int, photos: int) -> str:
+def count_label(videos: int, photos: int, gifs: int = 0) -> str:
     bits = []
     if videos:
         bits.append(f"{videos} video{'s' if videos != 1 else ''}")
+    if gifs:
+        bits.append(f"{gifs} gif{'s' if gifs != 1 else ''}")
     if photos:
         bits.append(f"{photos} photo{'s' if photos != 1 else ''}")
     return " · ".join(bits)
@@ -1656,7 +1683,42 @@ def pick_download_variant(item: dict[str, Any]) -> dict[str, Any] | None:
     }
 
 
-def download_all(info: dict[str, Any], output_dir: Path) -> list[Path]:
+def convert_mp4_to_gif(src: Path, dest: Path) -> None:
+    ffmpeg = which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg is required to convert GIFs")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    part = dest.with_name(dest.name + ".part.gif")
+    cmd = [
+        ffmpeg,
+        "-y",
+        "-nostdin",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src),
+        "-vf",
+        "split[s0][s1];[s0]palettegen=stats_mode=diff[p];[s1][p]paletteuse=dither=bayer:bayer_scale=5:diff_mode=rectangle",
+        "-fps_mode",
+        "vfr",
+        "-loop",
+        "0",
+        str(part),
+    ]
+    log(" ".join(cmd))
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True)
+        if proc.returncode:
+            lines = (proc.stderr or "").strip().splitlines()
+            detail = f": {lines[-1]}" if lines else ""
+            raise RuntimeError(f"ffmpeg exited with {proc.returncode}{detail}")
+        part.replace(dest)
+    except BaseException:
+        part.unlink(missing_ok=True)
+        raise
+
+
+def download_all(info: dict[str, Any], output_dir: Path, *, convert_gifs: bool = True) -> list[Path]:
     videos = info.get("videos") or []
     photos = [p for p in (info.get("photos") or []) if p.get("url")]
     if not videos and not photos:
@@ -1665,15 +1727,40 @@ def download_all(info: dict[str, Any], output_dir: Path) -> list[Path]:
         die(f"Not a directory: {output_dir}")
     output_dir.mkdir(parents=True, exist_ok=True)
     total = len(videos) + len(photos)
-    jobs: list[tuple[dict[str, Any], dict[str, Any], Path]] = []
+    jobs: list[tuple[dict[str, Any], dict[str, Any], Path, bool]] = []
+    video_count = 0
+    gif_count = 0
+    ffmpeg_checked = False
+    has_ffmpeg = False
+    warned_no_ffmpeg = False
     for i, item in enumerate(videos, 1):
         variant = pick_download_variant(item)
         if not variant:
             die(f"Video {i} has no downloadable URL")
-        jobs.append((item, variant, output_dir / output_filename(info, index=i, total=total, ext="mp4")))
+        gif = is_gif(item, variant["url"])
+        direct_gif = is_direct_gif_url(variant["url"])
+        convert_to_gif = False
+        ext = "mp4"
+        if gif:
+            gif_count += 1
+            if direct_gif:
+                ext = "gif"
+            elif convert_gifs:
+                if not ffmpeg_checked:
+                    has_ffmpeg = bool(which("ffmpeg"))
+                    ffmpeg_checked = True
+                if has_ffmpeg:
+                    ext = "gif"
+                    convert_to_gif = True
+                elif not warned_no_ffmpeg:
+                    sys.stderr.write("warning: ffmpeg not found, saving GIF as .mp4\n")
+                    warned_no_ffmpeg = True
+        else:
+            video_count += 1
+        jobs.append((item, variant, output_dir / output_filename(info, index=i, total=total, ext=ext), convert_to_gif))
     for i, item in enumerate(photos, len(videos) + 1):
         variant = {"url": item["url"], "container": "photo", "width": item.get("width"), "height": item.get("height")}
-        jobs.append((item, variant, output_dir / output_filename(info, index=i, total=total, ext=photo_ext(item["url"]))))
+        jobs.append((item, variant, output_dir / output_filename(info, index=i, total=total, ext=photo_ext(item["url"])), False))
 
     def res_label(item: dict[str, Any], variant: dict[str, Any]) -> str:
         if item.get("_ytdlp"):
@@ -1688,32 +1775,54 @@ def download_all(info: dict[str, Any], output_dir: Path) -> list[Path]:
     progress = Progress()
     progress.header(
         media_label(info),
-        count_label(len(videos), len(photos)),
-        [d.name for _, _, d in jobs],
-        [res_label(item, variant) for item, variant, _ in jobs],
+        count_label(video_count, len(photos), gif_count),
+        [d.name for _, _, d, _ in jobs],
+        [res_label(item, variant) for item, variant, _, _ in jobs],
     )
     started = time.monotonic()
     saved: list[Path] = []
     total_bytes = 0
-    for item, variant, dest in jobs:
+    for item, variant, dest, convert_to_gif in jobs:
         url = variant["url"]
         log(f"download  {url}  ->  {dest}")
         progress.start(dest.name)
         try:
-            dest = (
-                download_one(
-                    url,
-                    dest,
-                    container=variant.get("container") or guess_container(url),
-                    progress=progress,
-                    duration=item.get("duration"),
-                    source=item.get("_ytdlp"),
+            container = variant.get("container") or guess_container(url)
+            if convert_to_gif:
+                with tempfile.TemporaryDirectory(prefix="vurl-gif-") as tmpdir:
+                    tmp_mp4 = Path(tmpdir) / "source.mp4"
+                    fetched = (
+                        download_one(
+                            url,
+                            tmp_mp4,
+                            container=container,
+                            progress=progress,
+                            duration=item.get("duration"),
+                            source=item.get("_ytdlp"),
+                        )
+                        or tmp_mp4
+                    )
+                    convert_mp4_to_gif(fetched, dest)
+            else:
+                dest = (
+                    download_one(
+                        url,
+                        dest,
+                        container=container,
+                        progress=progress,
+                        duration=item.get("duration"),
+                        source=item.get("_ytdlp"),
+                    )
+                    or dest
                 )
-                or dest
-            )
         except KeyboardInterrupt:
             progress.fail("cancelled")
             raise SystemExit(130)
+        except Exception as exc:
+            if progress and progress.enabled:
+                progress.fail(str(exc))
+                raise SystemExit(1)
+            die(f"GIF conversion failed: {exc}")
         size = dest.stat().st_size if dest.exists() else None
         total_bytes += size or 0
         progress.done(res_label(item, variant), size)
@@ -1741,7 +1850,7 @@ def _main(argv: list[str] | None = None) -> None:
     if not args.no_check and output_dir is None:
         attach_head(info, all_variants=args.verbose)
     if output_dir is not None:
-        files = download_all(info, output_dir)
+        files = download_all(info, output_dir, convert_gifs=not args.no_gif)
         if args.json:
             payload = json_out(info, args.verbose)
             payload["files"] = [str(p) for p in files]

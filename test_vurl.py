@@ -312,7 +312,160 @@ class ProgressTests(unittest.TestCase):
     def test_labels(self) -> None:
         self.assertEqual(vurl.count_label(1, 4), "1 video · 4 photos")
         self.assertEqual(vurl.count_label(0, 1), "1 photo")
+        self.assertEqual(vurl.count_label(0, 0, 1), "1 gif")
+        self.assertEqual(vurl.count_label(1, 2, 2), "1 video · 2 gifs · 2 photos")
         self.assertEqual(vurl.media_label({"platform": "x", "author": {"screen_name": "kimo"}}), "x.com/kimo")
+
+
+class GifTests(unittest.TestCase):
+    def test_is_gif_by_type_and_tweet_video_url(self) -> None:
+        self.assertTrue(vurl.is_gif({"type": "gif", "url": "https://cdn/a.mp4"}))
+        self.assertTrue(vurl.is_gif({"type": "animated_gif", "url": "https://cdn/a.mp4"}))
+        self.assertTrue(vurl.is_gif({"type": "video", "url": "https://video.twimg.com/tweet_video/Abc.mp4"}))
+        self.assertFalse(vurl.is_gif({"type": "video", "url": "https://video.twimg.com/ext_tw_video/1/pu/vid/a.mp4"}))
+
+    def test_print_video_formats_gif_without_zero_duration(self) -> None:
+        item = {
+            "type": "gif",
+            "duration": 0,
+            "width": 252,
+            "height": 450,
+            "url": "https://video.twimg.com/tweet_video/Abc.mp4",
+            "head": {"bytes": 421471, "status": 200},
+            "variants": [],
+        }
+        buf = io.StringIO()
+        with mock.patch("sys.stdout", buf):
+            vurl.print_video(item, None, False)
+        out = buf.getvalue()
+        self.assertIn("GIF  252x450  411.6 KB", out)
+        self.assertNotIn("0:00", out)
+
+    def test_download_all_converts_gif_with_ffmpeg(self) -> None:
+        info = {
+            "platform": "x",
+            "id": "555",
+            "videos": [
+                {
+                    "type": "gif",
+                    "duration": 0,
+                    "width": 252,
+                    "height": 450,
+                    "url": "https://video.twimg.com/tweet_video/Abc.mp4",
+                    "variants": [{"url": "https://video.twimg.com/tweet_video/Abc.mp4", "container": "mp4"}],
+                }
+            ],
+            "photos": [{"url": "https://pbs.twimg.com/media/P.jpg?name=orig"}],
+        }
+        downloaded: list[Path] = []
+        converted: list[tuple[Path, Path]] = []
+
+        def fake_download_one(url: str, dest: Path, **_kw: object) -> Path:
+            dest.write_bytes(b"mp4")
+            downloaded.append(dest)
+            return dest
+
+        def fake_convert(src: Path, dest: Path) -> None:
+            converted.append((src, dest))
+            dest.write_bytes(b"GIF89a")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            vurl, "which", return_value="/usr/bin/ffmpeg"
+        ), mock.patch.object(vurl, "download_one", side_effect=fake_download_one), mock.patch.object(
+            vurl, "convert_mp4_to_gif", side_effect=fake_convert
+        ):
+            saved = vurl.download_all(info, Path(tmp))
+            self.assertEqual([p.name for p in saved], ["x-555-1.gif", "x-555-2.jpg"])
+            self.assertEqual(len(converted), 1)
+            self.assertEqual(converted[0][1].name, "x-555-1.gif")
+            self.assertEqual(converted[0][0].suffix, ".mp4")
+            self.assertFalse(converted[0][0].exists())
+            self.assertEqual((Path(tmp) / "x-555-1.gif").read_bytes(), b"GIF89a")
+
+    def test_download_all_no_gif_keeps_mp4(self) -> None:
+        info = {
+            "platform": "x",
+            "id": "556",
+            "videos": [
+                {
+                    "type": "gif",
+                    "duration": 0,
+                    "url": "https://video.twimg.com/tweet_video/Abc.mp4",
+                    "variants": [{"url": "https://video.twimg.com/tweet_video/Abc.mp4", "container": "mp4"}],
+                }
+            ],
+        }
+        def fake_dl(url: str, dest: Path, **_kw: object) -> Path:
+            dest.write_bytes(b"mp4")
+            return dest
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            vurl, "download_one", side_effect=fake_dl
+        ), mock.patch.object(vurl, "convert_mp4_to_gif") as conv:
+            saved = vurl.download_all(info, Path(tmp), convert_gifs=False)
+            self.assertEqual([p.name for p in saved], ["x-556.mp4"])
+            conv.assert_not_called()
+
+    def test_download_all_without_ffmpeg_falls_back_to_mp4(self) -> None:
+        info = {
+            "platform": "x",
+            "id": "557",
+            "videos": [
+                {
+                    "type": "gif",
+                    "duration": 0,
+                    "url": "https://video.twimg.com/tweet_video/Abc.mp4",
+                    "variants": [{"url": "https://video.twimg.com/tweet_video/Abc.mp4", "container": "mp4"}],
+                }
+            ],
+        }
+        def fake_dl(url: str, dest: Path, **_kw: object) -> Path:
+            dest.write_bytes(b"mp4")
+            return dest
+
+        err = io.StringIO()
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            vurl, "which", return_value=None
+        ), mock.patch.object(vurl, "download_one", side_effect=fake_dl), mock.patch("sys.stderr", err):
+            saved = vurl.download_all(info, Path(tmp))
+            self.assertEqual([p.name for p in saved], ["x-557.mp4"])
+            self.assertIn("ffmpeg not found", err.getvalue())
+
+    def test_download_all_direct_gif_url_skips_ffmpeg(self) -> None:
+        info = {
+            "platform": "generic",
+            "id": "558",
+            "videos": [
+                {
+                    "type": "gif",
+                    "url": "https://cdn.example.com/cat.gif",
+                    "variants": [{"url": "https://cdn.example.com/cat.gif", "container": None}],
+                }
+            ],
+        }
+        def fake_dl(url: str, dest: Path, **_kw: object) -> Path:
+            dest.write_bytes(b"GIF89a")
+            return dest
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            vurl, "download_one", side_effect=fake_dl
+        ), mock.patch.object(vurl, "convert_mp4_to_gif") as conv:
+            saved = vurl.download_all(info, Path(tmp))
+            self.assertEqual([p.name for p in saved], ["generic-558.gif"])
+            conv.assert_not_called()
+
+    def test_no_gif_flag_passed_to_download_all(self) -> None:
+        info = {
+            "platform": "x",
+            "id": "559",
+            "source": "test",
+            "videos": [{"type": "gif", "url": "https://video.twimg.com/tweet_video/Abc.mp4", "variants": []}],
+        }
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(
+            vurl, "fetch", return_value=info
+        ), mock.patch.object(vurl, "download_all", return_value=[]) as dl, mock.patch("sys.stdout", io.StringIO()):
+            vurl.main(["--no-gif", "-o", tmp, "https://x.com/i/status/559"])
+            self.assertFalse(dl.call_args.kwargs["convert_gifs"])
 
 
 class DetectTests(unittest.TestCase):
